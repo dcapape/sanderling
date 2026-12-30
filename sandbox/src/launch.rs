@@ -316,6 +316,18 @@ windows_link::link!("ntdll.dll" "system" fn NtCreateLowBoxToken(
 ) -> i32);
 windows_link::link!("ntdll.dll" "system" fn RtlNtStatusToDosError(status: i32) -> u32);
 
+/// Whether the system has app containers at all. Every Windows that Sanderling runs on does, and
+/// mi-os does not yet.
+pub fn has_containers() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    // SAFETY: both names end in a zero, and ntdll.dll is part of every process.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        GetProcAddress(ntdll, c"NtCreateLowBoxToken".as_ptr().cast()).is_some()
+    }
+}
+
 /// The browser's own token, for a process in this container and without privileges.
 fn token_for(container: &Identity) -> io::Result<OwnedHandle> {
     // SAFETY: the handles are checked before they are used, and then owned.

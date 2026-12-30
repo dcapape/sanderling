@@ -3451,7 +3451,17 @@ pub fn has_sandbox() -> bool {
         return value != "0";
     }
     let chosen = || Settings::load(&data_folder().ok()?)?.sandbox;
-    cfg!(any(windows, target_os = "linux", target_os = "macos")) && chosen().unwrap_or(true)
+    cfg!(any(windows, target_os = "linux", target_os = "macos"))
+        && chosen().unwrap_or_else(sandbox_by_default)
+}
+
+/// Whether pages run in the sandbox if the user has not chosen. mi-os has none yet, and without
+/// this no page would open there. The settings say so.
+pub fn sandbox_by_default() -> bool {
+    #[cfg(windows)]
+    return sanderling_sandbox::has_containers();
+    #[cfg(not(windows))]
+    true
 }
 
 fn servo_theme(theme: Theme) -> servo::Theme {

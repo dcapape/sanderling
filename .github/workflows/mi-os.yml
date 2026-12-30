@@ -1,0 +1,131 @@
+# Builds the version for mi-os and publishes it here. To publish another one, change VERSION: a
+# version that is published already is only built and tested.
+name: Version for mi-os
+
+on:
+  push:
+    branches: [mi-os]
+    paths-ignore: ["docs/**", "*.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: mi-os
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  VERSION: 0.1.0-preview.20-mios.1
+
+jobs:
+  # This runs the code of others, so it may not publish.
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: &cached |
+            ~/.cargo/registry
+            target
+          key: mi-os-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          restore-keys: mi-os-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - uses: actions/cache@v4
+        id: about
+        with:
+          path: about
+          key: cargo-about-0.9.3
+      - if: steps.about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
+      - run: echo "$PWD/about/bin" >> $env:GITHUB_PATH
+      # SANDERLING_RELEASE stays empty: with it the browser would count its users.
+      - name: Build
+        shell: bash
+        run: SANDERLING_MIOS="$VERSION" python packaging/profile/build.py --profile preview --locked --bin sanderling
+      # Kept even if a later step fails, so that the next run does not have to build Servo again.
+      - uses: actions/cache/save@v4
+        with:
+          path: *cached
+          key: mi-os-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+      - name: Make the zip
+        shell: bash
+        run: |
+          python packaging/package.py "$VERSION"
+          mkdir out
+          cp target/package/sanderling-"$VERSION"-windows-x64{,-source}.zip out/
+          cd out
+          sha256sum *.zip | sed 's/ \*/  /' | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanderling
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+      # These machines have no graphics card. Mesa draws without one. It is not in the zip.
+      - name: Get Mesa, for drawing without a graphics card
+        shell: bash
+        env:
+          MESA: 25.3.1
+          SHA256: f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/mesa.7z" "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA/mesa3d-$MESA-release-msvc.7z"
+          echo "$SHA256 *$RUNNER_TEMP/mesa.7z" | sha256sum --check
+          7z x -y "-o$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" 'x64/*' > /dev/null
+      - name: Try the zip, and whether it remembers the window
+        shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'unpacked here'
+          Expand-Archive "out/sanderling-$env:VERSION-windows-x64.zip" -DestinationPath $folder
+          $program = Get-ChildItem $folder -Recurse -Filter sanderling.exe
+          Copy-Item "$env:RUNNER_TEMP/mesa/x64/opengl32.dll", "$env:RUNNER_TEMP/mesa/x64/libgallium_wgl.dll" $program.DirectoryName
+          $output = Join-Path $env:RUNNER_TEMP 'output.txt'
+          $page = ([uri](Resolve-Path 'pages/article.html').Path).AbsoluteUri
+          # Here pages run in the sandbox, as in any Windows.
+          $run = Start-Process $program.FullName '--measure', $page -PassThru -RedirectStandardOutput $output
+          $handle = $run.Handle # Without this, ExitCode stays empty.
+          if (-not $run.WaitForExit(120000)) { $run.Kill(); throw 'it did not finish in two minutes' }
+          if ($run.ExitCode -ne 0) { throw "it stopped with code $($run.ExitCode)" }
+          $title = (Get-Content -Raw $output | ConvertFrom-Json).title
+          if ($title -ne 'article ready') { throw "the page has the title '$title'" }
+          ./packaging/mi-os/window.ps1 $program.FullName
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanderling
+      - name: Publish
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is published already."
+            exit 0
+          fi
+          official=${VERSION%-mios.*}
+          cat > notes.md <<END
+          [Sanderling $official](https://github.com/sanderlingbrowser/sanderling/releases/tag/v$official) with changes for [mi-os](https://github.com/dcapape/windrost), a hobby operating system. **This is not an official build**: its authors neither make nor review it. Get the official one from [sanderlingbrowser/sanderling](https://github.com/sanderlingbrowser/sanderling/releases).
+
+          - It remembers the size of the window.
+          - On mi-os, which has no app containers yet, pages run without the sandbox. On Windows they run in it.
+          - It does not count its users and does not update itself.
+          END
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Sanderling $official for mi-os" \
+            --notes-file notes.md --latest ./*.zip SHA256SUMS.txt

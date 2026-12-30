@@ -421,7 +421,7 @@ impl Browser {
             "usage_report": self.can_count_usage().then(|| self.counts_usage()),
             "sleep_after_minutes": settings.sleep_after().map_or(0.0, |time| time.as_secs_f32() / 60.0),
             "webgl": settings.webgl.unwrap_or(true),
-            "sandbox": settings.sandbox.unwrap_or(true),
+            "sandbox": settings.sandbox.unwrap_or_else(super::sandbox_by_default),
             "downloads": folder,
             "can_import": self.data.is_some(),
             "updates": updates.map(|updates| json!({

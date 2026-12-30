@@ -2,6 +2,10 @@ Sanderling VERSION, preview for Windows
 
 A web browser written in Rust, built on the Servo engine.
 
+This is not an official build. It is made for mi-os, with changes that its
+authors have not reviewed: https://github.com/dcapape/sanderling/tree/mi-os
+On mi-os pages run WITHOUT the sandbox, which that system does not have yet.
+
 THIS IS A PREVIEW. DO NOT USE IT FOR BANKING, PASSWORDS OR ANYTHING PRIVATE.
 Pages run in a sandbox, but that is new, and drawing and video still happen
 outside of it. A malicious page that finds a bug there could reach your files.

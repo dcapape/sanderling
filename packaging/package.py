@@ -23,7 +23,7 @@ import signing
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target" / "package"
 UPDATER = ROOT / "target" / "updater"
-REPOSITORY = "https://github.com/sanderlingbrowser/sanderling"
+REPOSITORY = "https://github.com/dcapape/sanderling"
 TARGET = "x86_64-pc-windows-msvc"
 
 # What the README says about the zip, and what it says once it is installed.
@@ -121,7 +121,7 @@ def is_a_version(version):
 def check_release(program, version):
     """The program says which version it is when it is counted, see src/usage.rs. Test builds are not."""
     if not version.startswith("0.0.0") and version.encode() not in program.read_bytes():
-        sys.exit(f"build {program.name} with SANDERLING_RELEASE={version} in the environment")
+        sys.exit(f"build {program.name} with SANDERLING_MIOS={version} in the environment")
 
 
 def source_note(version, archive=None):

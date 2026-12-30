@@ -20,7 +20,7 @@ mod macos;
 mod outside;
 
 #[cfg(windows)]
-pub use launch::{Child, Policy, spawn};
+pub use launch::{Child, Policy, has_containers, spawn};
 #[cfg(target_os = "linux")]
 pub use linux::{close_inherited, confine};
 #[cfg(target_os = "macos")]

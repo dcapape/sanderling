@@ -83,7 +83,8 @@ pub fn name_of_this_version() -> String {
     let program = std::env::current_exe().ok();
     let installed = program.as_deref().and_then(Installation::of);
     installed.map_or_else(
-        || release().unwrap_or(env!("CARGO_PKG_VERSION")).to_owned(),
+        // `release` would also have this build count its users for those who make Sanderling.
+        || option_env!("SANDERLING_MIOS").unwrap_or(env!("CARGO_PKG_VERSION")).to_owned(),
         |(_, version)| version.to_string(),
     )
 }
