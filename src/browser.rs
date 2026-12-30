@@ -515,10 +515,21 @@ impl Browser {
 
         // Wayland does not say which one is the main one, and keeps windows from being too large.
         let screen = (event_loop.primary_monitor())
-            .map(|screen| screen.size().to_logical(screen.scale_factor()));
+            .map(|screen| screen.size().to_logical::<f64>(screen.scale_factor()));
+        // Screens are often small there, and the usual window would stick out.
+        let small_screen = screen.filter(|screen| {
+            is_mi_os()
+                && !options.is_hidden()
+                && settings.window_size.is_none()
+                && (screen.width < 1280.0 || screen.height < 800.0)
+        });
+        let last_size = match small_screen {
+            Some(screen) => Some((screen.width * 0.8, screen.height * 0.8)),
+            None => settings.window_size,
+        };
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
-            .with_inner_size(first_size(settings.window_size, screen))
+            .with_inner_size(first_size(last_size, screen))
             // Measuring opens many windows in a row, which must not disturb anyone.
             .with_visible(!options.is_hidden() && !options.left_monitor)
             .with_active(!options.is_hidden() && !options.left_monitor);
@@ -533,7 +544,10 @@ impl Browser {
                 attributes = attributes.with_position(position);
             }
         }
-        let is_maximized = (start.from.as_ref()).map_or(settings.is_maximized, |from| from.is_maximized);
+        let is_maximized = match &start.from {
+            Some(from) => from.is_maximized,
+            None => settings.is_maximized || small_screen.is_some(),
+        };
         // The system's frame should not show for a moment, so Windows shows the window only once it
         // has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
@@ -824,7 +838,8 @@ impl Browser {
                 browser.tabs.activate(0);
             }
         }
-        if is_first_start && !has_address {
+        // mi-os has no other browser to import from, and opens this one mostly with an address.
+        if is_first_start && (!has_address || is_mi_os()) {
             browser.save_settings();
             if !import::find().is_empty() {
                 browser.show_import();
@@ -3465,10 +3480,14 @@ pub fn has_sandbox() -> bool {
 /// Whether pages run in the sandbox if the user has not chosen. mi-os has none yet, and without
 /// this no page would open there. The settings say so.
 pub fn sandbox_by_default() -> bool {
+    !is_mi_os()
+}
+
+fn is_mi_os() -> bool {
     #[cfg(windows)]
-    return sanderling_sandbox::has_containers();
+    return !sanderling_sandbox::has_containers();
     #[cfg(not(windows))]
-    true
+    false
 }
 
 fn servo_theme(theme: Theme) -> servo::Theme {
