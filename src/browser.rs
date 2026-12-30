@@ -64,7 +64,7 @@ use servo::{
 use url::Url;
 use vello_cpu::Pixmap;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
@@ -130,7 +130,7 @@ use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
-use crate::window::Window;
+use crate::window::{Window, first_size};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -513,9 +513,13 @@ impl Browser {
             SystemTheme::new(waker.clone_box(), follows)
         });
 
+        // Wayland does not say which one is the main one, and keeps windows from being too large.
+        let screen = (event_loop.primary_monitor())
+            .map(|screen| screen.size().to_logical(screen.scale_factor()));
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
-            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_inner_size(first_size(settings.window_size, screen))
+            .with_maximized(settings.is_maximized)
             // Measuring opens many windows in a row, which must not disturb anyone.
             .with_visible(!options.is_hidden() && !options.left_monitor)
             .with_active(!options.is_hidden() && !options.left_monitor);
@@ -1414,6 +1418,7 @@ impl Browser {
     /// Call this when the window has another size.
     fn resized(&mut self) {
         self.frame_changed();
+        self.window.note_size();
         self.close_popup();
         self.close_lists();
         self.arrange_side();
@@ -3008,11 +3013,14 @@ impl App {
         let Some(shared) = self.shared.take() else {
             return;
         };
+        let current = shared.windows.current();
+        if let Some(window) = self.windows.iter().find(|window| window.id == current) {
+            window.save_window();
+        }
         // Writing can take a moment, which nobody has to watch.
         for window in &mut self.windows {
             window.window.set_visible(false);
         }
-        let current = shared.windows.current();
         // The others come back with the window that was used last.
         self.windows.sort_by_key(|window| window.id == current);
         let mut others = Vec::new();

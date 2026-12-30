@@ -31,6 +31,12 @@ pub struct Settings {
     /// Whether the window has the system's title bar, and not our own with the tabs in it. On
     /// Linux it counts at once, elsewhere from the next start.
     pub system_frame: bool,
+    /// How large the window was when the browser closed: the width and the height, without the
+    /// scale of the screen. If it was maximized, the size that it goes back to. None is the usual
+    /// size.
+    pub window_size: Option<(f64, f64)>,
+    /// Whether the window was maximized then.
+    pub is_maximized: bool,
     /// Whether the tabs are in a list at the side, and not in a row at the top.
     pub vertical_tabs: bool,
     /// Whether that list shows only the icons.
@@ -133,6 +139,26 @@ impl Settings {
         limit.filter(|limit| !limit.is_zero())
     }
 
+    /// Keeps how large the window is, when the browser closes. The rest stays as it is in the file,
+    /// which the user can have changed by hand since the browser has read it.
+    pub fn save_window(
+        folder: &Path,
+        size: Option<(f64, f64)>,
+        is_maximized: bool,
+    ) -> std::io::Result<()> {
+        // Without a file, the next start is still the first one, see `Browser::open`.
+        let Some(before) = Self::load(folder) else {
+            return Ok(());
+        };
+        let mut settings = before.clone();
+        settings.window_size = size.or(before.window_size);
+        settings.is_maximized = is_maximized;
+        if settings == before {
+            return Ok(());
+        }
+        settings.save(folder)
+    }
+
     pub fn save(&self, folder: &Path) -> std::io::Result<()> {
         whole_file::write(&folder.join(FILE), &serde_json::to_vec_pretty(self)?)
     }
@@ -151,6 +177,31 @@ mod tests {
         assert_eq!(settings.appearance, Some(Appearance::Dark));
         assert_eq!(settings.ad_blocking, Some(false));
         assert!(Settings::read(b"{").is_err());
+    }
+
+    #[test]
+    fn remembers_the_window() {
+        let folder = std::env::temp_dir().join(format!("sanderling-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // It does not take the place of the first start.
+        Settings::save_window(&folder, Some((900.0, 700.0)), false).unwrap();
+        assert_eq!(Settings::load(&folder), None);
+
+        std::fs::write(folder.join(FILE), r#"{"zoom": 1.5}"#).unwrap();
+        Settings::save_window(&folder, Some((900.0, 700.0)), false).unwrap();
+        let mut expected = Settings {
+            zoom: Some(1.5),
+            window_size: Some((900.0, 700.0)),
+            ..Settings::default()
+        };
+        assert_eq!(Settings::load(&folder), Some(expected.clone()));
+
+        // Nobody has seen a size of its own, so the one from before stays.
+        Settings::save_window(&folder, None, true).unwrap();
+        expected.is_maximized = true;
+        assert_eq!(Settings::load(&folder), Some(expected));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

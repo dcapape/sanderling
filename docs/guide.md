@@ -60,6 +60,8 @@ Files can be dragged from other programs onto a page that takes them, such as an
 
 Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderling://settings`. What it changes is in `settings.json`, in the data folder. `src/settings_page/` has the page and `src/browser/settings_page.rs` what it does. Web pages and extensions can neither open nor ask it.
 
+A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen.
+
 "Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases and caches of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
 
 After a crash Sanderling offers to open the tabs again. "Always start with the tabs of last time" in the menu of a tab does that at every start (`reopen_tabs` in `settings.json`). The open tabs are kept in the folder `sessions` in the data folder, with their addresses and titles. `src/session.rs` describes it.

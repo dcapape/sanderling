@@ -144,6 +144,19 @@ impl Browser {
         }
     }
 
+    /// Has the next start open a window as large as this one. As above, except in private windows.
+    pub(super) fn save_window(&self) {
+        if let Some(data) = &self.data
+            && let Err(error) = Settings::save_window(
+                data,
+                self.window.chosen_size(),
+                self.window.was_maximized(),
+            )
+        {
+            eprintln!("sanderling: could not save the size of the window: {error}");
+        }
+    }
+
     fn add_import_result(&mut self, result: String) {
         if let Some(dialog) = &mut self.import {
             dialog.add_result(result);
