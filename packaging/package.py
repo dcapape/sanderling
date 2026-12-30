@@ -226,7 +226,8 @@ def main(version):
     archive = OUT / f"{name}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         for path in sorted(path for path in folder.rglob("*") if path.is_file()):
-            output.write(path, f"{name}/{path.relative_to(folder).as_posix()}")
+            # Without a folder around it, so that the browser is at the same place after an update.
+            output.write(path, path.relative_to(folder).as_posix())
     setup, package = updates(version, folder, name)
     source_archive = OUT / f"{name}-source.zip"
     run("git", "archive", "--format=zip", f"--prefix={name}-source/", "-o", str(source_archive), "HEAD")
