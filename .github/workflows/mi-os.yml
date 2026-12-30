@@ -15,7 +15,7 @@ concurrency:
 permissions: {}
 
 env:
-  VERSION: 0.1.0-preview.21-mios.1
+  VERSION: 0.1.0-preview.22-mios.1
 
 jobs:
   # This runs the code of others, so it may not publish.
