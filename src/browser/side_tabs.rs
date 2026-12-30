@@ -111,7 +111,7 @@ impl Browser {
         let Some(side) = &mut self.side else { return };
         let tabs = self.tabs.views();
         let active = self.tabs.active_index();
-        side.follow(tabs.len(), active);
+        side.follow(tabs.len(), self.tabs.pinned_count(), active);
         side.draw(
             &mut self.fonts,
             &View {

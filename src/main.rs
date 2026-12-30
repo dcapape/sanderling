@@ -51,6 +51,7 @@ mod signals;
 mod start_page;
 mod strip;
 mod suggestions;
+mod tab_color;
 mod tabs;
 mod text;
 mod text_field;

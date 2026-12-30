@@ -11,6 +11,7 @@ use winit::window::Theme;
 
 use crate::canvas::{Canvas, Color};
 use crate::frame::FrameView;
+use crate::tab_color::{self, TabColor};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
 
@@ -20,7 +21,7 @@ pub const BOOKMARKS_HEIGHT: f64 = 30.0;
 pub const fn height(has_tabs: bool) -> f64 {
     BAR_HEIGHT + if has_tabs { TABS_HEIGHT } else { 0.0 }
 }
-const TABS_HEIGHT: f64 = 40.0;
+pub const TABS_HEIGHT: f64 = 40.0;
 const BAR_HEIGHT: f64 = 40.0;
 /// How far the tabs stay away from the top of the window and from the bar.
 const TAB_GAP: f64 = 6.0;
@@ -35,6 +36,8 @@ const HANDLE: f64 = 40.0;
 const MARGIN: f64 = 8.0;
 const WIDEST_TAB: f64 = 220.0;
 const NARROWEST_TAB: f64 = 44.0;
+/// Pinned tabs have only an icon.
+const PINNED_TAB: f64 = 44.0;
 const BUTTON: f64 = 32.0;
 const CLOSE: f64 = 20.0;
 const STAR: f64 = 24.0;
@@ -63,6 +66,8 @@ pub struct Colors {
     pub faint: Color,
     pub accent: Color,
     pub selection: Color,
+    /// Those that a double click gives to a tab.
+    pub tabs: &'static [Color; tab_color::COUNT],
 }
 
 /// Windows blends what shows through with light or dark by itself. macOS only blurs it, so more of
@@ -79,6 +84,7 @@ const LIGHT: Colors = Colors {
     faint: Color::from_rgb8(0x6b, 0x70, 0x7b),
     accent: Color::from_rgb8(0xd9, 0x48, 0x1c),
     selection: Color::from_rgb8(0xf8, 0xc9, 0xb5),
+    tabs: &tab_color::LIGHT,
 };
 
 const DARK: Colors = Colors {
@@ -91,6 +97,7 @@ const DARK: Colors = Colors {
     faint: Color::from_rgb8(0x9a, 0x9e, 0xa9),
     accent: Color::from_rgb8(0xff, 0x7a, 0x4a),
     selection: Color::from_rgb8(0x7a, 0x3a, 0x22),
+    tabs: &tab_color::DARK,
 };
 
 /// For private windows, whatever the system's theme is, so that nobody takes one for another.
@@ -104,6 +111,7 @@ const PRIVATE: Colors = Colors {
     faint: Color::from_rgb8(0xae, 0xa2, 0xca),
     accent: Color::from_rgb8(0xb7, 0x9c, 0xff),
     selection: Color::from_rgb8(0x5d, 0x43, 0x9c),
+    tabs: &tab_color::DARK,
 };
 
 pub fn colors(theme: Theme) -> &'static Colors {
@@ -164,11 +172,15 @@ pub enum Target {
 pub struct TabView {
     pub title: String,
     pub icon: Option<Arc<Pixmap>>,
+    pub color: Option<TabColor>,
     pub is_loading: bool,
     /// Whether the button for loading it again stops that instead.
     pub can_stop: bool,
     /// How far along the line under the address bar is, from 0 to 1.
     pub progress: f64,
+    pub is_pinned: bool,
+    /// Whether something has happened there that the user has not seen.
+    pub has_news: bool,
 }
 
 impl PartialEq for TabView {
@@ -178,7 +190,12 @@ impl PartialEq for TabView {
             (None, None) => true,
             _ => false,
         };
-        is_same_icon && self.is_loading == other.is_loading && self.title == other.title
+        is_same_icon
+            && self.color == other.color
+            && self.is_loading == other.is_loading
+            && self.title == other.title
+            && self.is_pinned == other.is_pinned
+            && self.has_news == other.has_news
     }
 }
 
@@ -316,6 +333,8 @@ struct Parts<'a> {
     frame: FrameView,
     /// None if they are at the side.
     tabs: Option<usize>,
+    /// How many of them are pinned.
+    pinned: usize,
     active: usize,
     update: Option<UpdateView>,
     has_downloads: bool,
@@ -358,6 +377,7 @@ impl Layout {
             width,
             frame,
             tabs,
+            pinned,
             active,
             update,
             has_downloads,
@@ -387,16 +407,33 @@ impl Layout {
         };
         let room = width - tabs_left - 2.0 * MARGIN - BUTTON - tabs_taken;
         let room = room.max(NARROWEST_TAB);
-        let tab_width = (room / tabs.max(1) as f64).clamp(NARROWEST_TAB, WIDEST_TAB);
-        let shown = shown_tabs(tabs, active, (room / tab_width + 0.001) as usize);
-        let tabs: Vec<_> = shown
-            .enumerate()
-            .map(|(place, tab)| {
-                let left = tabs_left + place as f64 * tab_width;
-                let right = left + tab_width - 4.0;
-                (tab, Rect::new(left, TAB_GAP, right, TABS_HEIGHT - TAB_GAP))
-            })
-            .collect();
+        let pinned = pinned.min(tabs);
+        let others = tabs - pinned;
+        // One of the others always has room.
+        let kept = if others > 0 { NARROWEST_TAB } else { 0.0 };
+        let pinned_room = ((room - kept) / PINNED_TAB + 0.001) as usize;
+        let pinned_shown = match pinned {
+            0 => 0..0,
+            _ => shown_tabs(pinned, active.min(pinned - 1), pinned_room),
+        };
+        let room = (room - pinned_shown.len() as f64 * PINNED_TAB).max(NARROWEST_TAB);
+        let tab_width = (room / others.max(1) as f64).clamp(NARROWEST_TAB, WIDEST_TAB);
+        let shown = match others {
+            0 => 0..0,
+            _ => shown_tabs(
+                others,
+                active.saturating_sub(pinned),
+                (room / tab_width + 0.001) as usize,
+            ),
+        };
+        let mut left = tabs_left;
+        let mut place = |tab, width: f64| {
+            let place = Rect::new(left, TAB_GAP, left + width - 4.0, TABS_HEIGHT - TAB_GAP);
+            left += width;
+            (tab, place)
+        };
+        let mut tabs: Vec<_> = pinned_shown.map(|tab| place(tab, PINNED_TAB)).collect();
+        tabs.extend(shown.map(|tab| place(pinned + tab, tab_width)));
         let button = |left: f64, middle: f64| {
             Rect::from_center_size((left + BUTTON / 2.0, middle), (BUTTON, BUTTON - 4.0))
         };
@@ -642,7 +679,7 @@ impl Strip {
                 is_close_hovered: view.hovered == Some(Target::CloseTab(*index)),
                 has_letter: false,
             };
-            if let Some(color) = look.back(colors) {
+            if let Some(color) = look.back(view.tabs[*index].color, colors) {
                 canvas.fill(&rounded(*place, TAB_RADIUS, scale), color);
             }
             draw_tab(
@@ -659,6 +696,7 @@ impl Strip {
         // Between tabs that have nothing behind them, for telling them apart.
         let is_plain = |index: usize| {
             index != view.active
+                && view.tabs[index].color.is_none()
                 && !matches!(view.hovered,
                     Some(Target::Tab(hovered) | Target::CloseTab(hovered)) if hovered == index)
         };
@@ -876,6 +914,7 @@ impl View<'_> {
             width: self.width,
             frame: self.frame,
             tabs: self.has_tabs.then_some(self.tabs.len()),
+            pinned: self.tabs.iter().take_while(|tab| tab.is_pinned).count(),
             active: self.active,
             update: self.update,
             has_downloads: self.downloads.is_some(),
@@ -899,6 +938,13 @@ impl View<'_> {
         let tabs = self.layout().tabs;
         let under = tabs.iter().find(|(_, place)| x < place.x1 + 2.0);
         under.or(tabs.last()).map_or(0, |(index, _)| *index)
+    }
+
+    /// Where a tab is, if it shows.
+    pub fn tab_area(&self, index: usize) -> Option<Rect> {
+        let tabs = self.layout().tabs;
+        let found = tabs.iter().find(|(tab, _)| *tab == index)?;
+        Some(found.1)
     }
 
     /// Where the address bar is, for the window of an input method.
@@ -966,7 +1012,20 @@ pub struct TabLook {
 
 impl TabLook {
     /// The colour behind it.
-    pub fn back(self, colors: &Colors) -> Option<Color> {
+    pub fn back(self, color: Option<TabColor>, colors: &Colors) -> Option<Color> {
+        if let Some(color) = color {
+            // The active one has to stand out among others with colours.
+            let strength = match self {
+                Self {
+                    is_active: true, ..
+                } => 1.0,
+                Self {
+                    is_hovered: true, ..
+                } => 0.7,
+                _ => 0.5,
+            };
+            return Some(color.of(colors.tabs).multiply_alpha(strength));
+        }
         match self {
             Self {
                 is_active: true, ..
@@ -990,22 +1049,28 @@ pub fn draw_tab(
     scale: f64,
 ) {
     let is_active = look.is_active;
+    let is_colored = tab.color.is_some();
     let middle = place.center().y;
     // In the middle if there is only room for the icon.
-    let icon_left = place.x0 + ((place.width() - ICON) / 2.0).min(10.0);
+    let icon_left = match (place.width() - ICON) / 2.0 {
+        middle if tab.is_pinned && close_button(place).is_none() => place.x0 + middle,
+        middle => place.x0 + middle.min(10.0),
+    };
     let icon = Rect::from_center_size((icon_left + ICON / 2.0, middle), (ICON, ICON));
     let mut text_left = place.x0 + 12.0;
     if tab.is_loading {
         let dots = [-5.0, 0.0, 5.0].map(|x| (icon.center().x + x, middle));
         for dot in dots {
             let dot = Rect::from_center_size(dot, (3.0, 3.0));
-            canvas.fill(&rounded(dot, 1.5, scale), colors.accent);
+            // The accent is too close to some of the colours.
+            let color = if is_colored { colors.text } else { colors.accent };
+            canvas.fill(&rounded(dot, 1.5, scale), color);
         }
         text_left = icon.x1 + 8.0;
     } else if let Some(image) = &tab.icon {
         canvas.image(image, (icon.x0 * scale, icon.y0 * scale));
         text_left = icon.x1 + 8.0;
-    } else if look.has_letter {
+    } else if look.has_letter || tab.is_pinned {
         let letter = tab.title.chars().find(|letter| letter.is_alphanumeric());
         let letter: String = letter.into_iter().flat_map(char::to_uppercase).collect();
         canvas.fill(&rounded(icon.inset(1.0), 4.0, scale), colors.hover);
@@ -1016,14 +1081,26 @@ pub fn draw_tab(
         text_left = icon.x1 + 8.0;
     }
 
-    let close = close_button(place).filter(|_| is_active || look.is_hovered);
+    if tab.has_news && !tab.is_loading {
+        let dot = Point::new(icon.center().x, icon.y1 + 4.0);
+        let dot = Rect::from_center_size(dot, (4.0, 4.0));
+        canvas.fill(&rounded(dot, 2.0, scale), colors.accent);
+    }
+
+    let close = close_button(place).filter(|_| !tab.is_pinned && (is_active || look.is_hovered));
     let text_right = close.map_or(place.x1 - 8.0, |close| close.x0 - 2.0);
-    if text_right > text_left {
+    // Next to an icon in the middle there is only room for a piece of a letter.
+    let has_text = !tab.is_pinned || close_button(place).is_some();
+    if has_text && text_right > text_left {
         let size = (12.0 * scale) as f32;
         let line = fonts.line(&tab.title, size);
         let area = Rect::new(text_left, place.y0, text_right, place.y1);
         canvas.clip(scaled(area, scale));
-        let color = if is_active { colors.text } else { colors.faint };
+        let color = if is_active || is_colored {
+            colors.text
+        } else {
+            colors.faint
+        };
         let baseline = (middle + 4.5) * scale;
         canvas.text(&line, size, (text_left * scale, baseline), color);
         canvas.unclip();
@@ -1491,6 +1568,40 @@ pub fn rounded(place: Rect, radius: f64, scale: f64) -> RoundedRect {
 mod tests {
     use super::*;
 
+    /// The names of tabs with colours, by the measure of the Web Content Accessibility Guidelines.
+    #[test]
+    fn colored_tabs_can_be_read() {
+        fn light(color: Color) -> f32 {
+            let [red, green, blue, _] = color.components.map(|part| {
+                if part <= 0.04045 {
+                    part / 12.92
+                } else {
+                    ((part + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * red + 0.7152 * green + 0.0722 * blue
+        }
+        for colors in [&LIGHT, &DARK, &PRIVATE] {
+            let mut color = None;
+            while let Some(next) = TabColor::after(color) {
+                color = Some(next);
+                for (is_active, is_hovered) in [(true, false), (false, true), (false, false)] {
+                    let look = TabLook {
+                        is_active,
+                        is_hovered,
+                        is_close_hovered: false,
+                        has_letter: false,
+                    };
+                    let back = look.back(color, colors).unwrap();
+                    let back = mix(colors.back, back, back.components[3]);
+                    let (one, other) = (light(colors.text) + 0.05, light(back) + 0.05);
+                    let contrast = one.max(other) / one.min(other);
+                    assert!(contrast >= 4.5, "{next:?}: {contrast}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn everything_can_be_clicked() {
         for width in [500.0, 1280.0, 3840.0] {
@@ -1620,6 +1731,37 @@ mod tests {
         };
         assert_eq!(tabs(true).at(Point::new(50.0, 0.0)), Some(Target::Tab(0)));
         assert_eq!(tabs(false).at(Point::new(50.0, 0.0)), None);
+    }
+
+    #[test]
+    fn pinned_tabs() {
+        for (width, pinned, tabs, active) in [
+            (800.0, 3, 5, 0),
+            (800.0, 3, 5, 4),
+            (800.0, 2, 2, 1),
+            (800.0, 3, 100, 60),
+            (800.0, 60, 100, 40),
+            (800.0, 60, 100, 99),
+            (500.0, 60, 60, 59),
+        ] {
+            let layout = Layout::new(&Parts {
+                width,
+                tabs: Some(tabs),
+                pinned,
+                active,
+                ..Parts::default()
+            });
+            assert!(layout.tabs.iter().any(|(index, _)| *index == active));
+            assert!(layout.new_tab.unwrap().x1 <= width);
+            for pair in layout.tabs.windows(2) {
+                assert!(pair[0].0 < pair[1].0 && pair[0].1.x1 < pair[1].1.x0);
+            }
+            for (index, place) in &layout.tabs {
+                assert_eq!(layout.at(place.center()), Some(Target::Tab(*index)));
+                assert_eq!(place.width() == PINNED_TAB - 4.0, *index < pinned || tabs == 100);
+            }
+            assert_eq!(layout.tabs.iter().any(|(index, _)| *index >= pinned), tabs > pinned);
+        }
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! The list of tabs at the side of the window, in place of the row at the top.
 
-use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +28,10 @@ const EDGE: f64 = 5.0;
 const HEADER: f64 = 36.0;
 const ROW: f64 = 34.0;
 const PADDING: f64 = 6.0;
+/// Pinned tabs share rows. Each is at least this wide.
+const PINNED: f64 = 40.0;
+/// Between the pinned tabs and the others.
+const GAP: f64 = 9.0;
 /// How long the mouse has to stay on the icons before the names show. Not when it only passes.
 const OPEN_AFTER: Duration = Duration::from_millis(200);
 
@@ -38,21 +41,71 @@ struct Layout {
     width: f64,
     height: f64,
     count: usize,
+    /// How many of the tabs are pinned. They are the first ones.
+    pinned: usize,
     offset: f64,
     can_resize: bool,
 }
 
 impl Layout {
-    /// The part for the tabs. The button for a new one is below it.
+    /// The most height that all tabs together can get.
+    fn room(&self) -> f64 {
+        (self.height - HEADER - ROW - PADDING).max(ROW)
+    }
+
+    /// How many pinned tabs share a row. With only the icons each has its own, so that they stay
+    /// where they are when the names show.
+    fn columns(&self) -> usize {
+        if self.can_resize {
+            (((self.width - 2.0 * PADDING) / PINNED) as usize).max(1)
+        } else {
+            1
+        }
+    }
+
+    /// The height of the pinned tabs, with the gap below them.
+    fn pinned_height(&self) -> f64 {
+        let gap = if (1..self.count).contains(&self.pinned) { GAP } else { 0.0 };
+        self.pinned.div_ceil(self.columns()) as f64 * ROW + gap
+    }
+
+    /// Whether the pinned tabs stay when the others scroll. Not if there are too many of them.
+    fn pins_stay(&self) -> bool {
+        self.pinned_height() <= self.room() / 2.0
+    }
+
+    /// The height of the pinned tabs that scroll with the others.
+    fn scrolled_pins(&self) -> f64 {
+        if self.pins_stay() { 0.0 } else { self.pinned_height() }
+    }
+
+    /// The height of all that scrolls.
+    fn content(&self) -> f64 {
+        self.scrolled_pins() + (self.count - self.pinned) as f64 * ROW
+    }
+
+    /// The part that scrolls. The button for a new tab is below it.
     fn list(&self) -> Rect {
-        let room = (self.height - HEADER - ROW - PADDING).max(ROW);
-        let height = (self.count as f64 * ROW).min(room);
-        Rect::new(0.0, HEADER, self.width, HEADER + height)
+        let above = self.pinned_height() - self.scrolled_pins();
+        let height = self.content().min(self.room() - above);
+        Rect::new(0.0, HEADER + above, self.width, HEADER + above + height)
+    }
+
+    /// The part for all tabs.
+    fn tabs(&self) -> Rect {
+        Rect { y0: HEADER, ..self.list() }
     }
 
     /// How far the tabs can scroll.
     fn most(&self) -> f64 {
-        (self.count as f64 * ROW - self.list().height()).max(0.0)
+        (self.content() - self.list().height()).max(0.0)
+    }
+
+    /// Where the first pinned tab starts, and the first of the others.
+    fn tops(&self) -> (f64, f64) {
+        let others = self.list().y0 + self.scrolled_pins() - self.offset;
+        let pins = if self.pins_stay() { HEADER } else { others - self.pinned_height() };
+        (pins, others)
     }
 
     fn row(&self, top: f64) -> Rect {
@@ -65,7 +118,18 @@ impl Layout {
     }
 
     fn tab(&self, index: usize) -> Rect {
-        self.row(HEADER + index as f64 * ROW - self.offset)
+        let (pins, others) = self.tops();
+        if index >= self.pinned {
+            return self.row(others + (index - self.pinned) as f64 * ROW);
+        }
+        let columns = self.columns();
+        let row = self.row(pins + (index / columns) as f64 * ROW);
+        if columns == 1 {
+            return row;
+        }
+        let width = (row.width() + 2.0) / columns as f64;
+        let left = row.x0 + (index % columns) as f64 * width;
+        Rect::new(left, row.y0, left + width - 2.0, row.y1)
     }
 
     fn new_tab(&self) -> Rect {
@@ -77,10 +141,14 @@ impl Layout {
     }
 
     /// Those that show, also in part.
-    fn shown(&self) -> Range<usize> {
-        let first = (self.offset / ROW) as usize;
-        let end = ((self.offset + self.list().height()) / ROW).ceil() as usize;
-        first.min(self.count)..end.min(self.count)
+    fn shown(&self) -> Vec<usize> {
+        let list = self.list();
+        let is_shown = |index: &usize| {
+            let tab = self.tab(*index);
+            let is_fixed = *index < self.pinned && self.pins_stay();
+            is_fixed || (tab.y0 < list.y1 && tab.y1 > list.y0)
+        };
+        (0..self.count).filter(is_shown).collect()
     }
 
     fn at(&self, point: Point) -> Option<Target> {
@@ -93,9 +161,13 @@ impl Layout {
         if self.toggle().contains(point) {
             return Some(Target::SideToggle);
         }
-        if self.list().contains(point) {
+        if self.tabs().contains(point) {
             // Without the gaps between them, so that no click gets lost.
-            let index = self.place(point.y);
+            let index = self.place(point);
+            if index < self.pinned {
+                let is_there = self.tab(index).inset(2.0).contains(point);
+                return Some(if is_there { Target::Tab(index) } else { Target::Side });
+            }
             return Some(match close_button(self.tab(index)) {
                 Some(close) if close.contains(point) => Target::CloseTab(index),
                 _ => Target::Tab(index),
@@ -108,17 +180,33 @@ impl Layout {
         })
     }
 
-    /// The tab at a height, or the closest one that shows.
-    fn place(&self, y: f64) -> usize {
-        let list = self.list();
-        let y = y.min(list.y1 - 1.0).max(list.y0);
-        let index = ((y - HEADER + self.offset) / ROW) as usize;
+    /// The tab at a point, or the closest one that shows.
+    fn place(&self, point: Point) -> usize {
+        let tabs = self.tabs();
+        let y = point.y.min(tabs.y1 - 1.0).max(tabs.y0);
+        let (pins, others) = self.tops();
+        // Others that have scrolled up are behind pinned tabs that stay.
+        let end = if self.pins_stay() { self.list().y0 } else { others };
+        if y < end && self.pinned > 0 {
+            let columns = self.columns();
+            let width = (self.width - 2.0 * PADDING) / columns as f64;
+            let column = ((point.x - PADDING) / width).max(0.0) as usize;
+            let row = ((y - pins) / ROW).max(0.0) as usize;
+            return (row * columns + column.min(columns - 1)).min(self.pinned - 1);
+        }
+        let index = self.pinned + ((y - others).max(0.0) / ROW) as usize;
         index.min(self.count.saturating_sub(1))
     }
 
     /// The offset with which a tab shows in full.
     fn reveal(&self, index: usize) -> f64 {
-        let top = index as f64 * ROW;
+        let top = if index >= self.pinned {
+            self.scrolled_pins() + (index - self.pinned) as f64 * ROW
+        } else if self.pins_stay() {
+            return self.offset;
+        } else {
+            (index / self.columns()) as f64 * ROW
+        };
         let lowest = (top + ROW - self.list().height()).max(0.0);
         self.offset.clamp(lowest.min(top), top).min(self.most())
     }
@@ -164,6 +252,7 @@ pub struct Side {
     height: f64,
     room: f64,
     count: usize,
+    pinned: usize,
     offset: f64,
     /// The tab that was brought into sight last.
     revealed: Option<usize>,
@@ -183,6 +272,7 @@ impl Side {
             height: 0.0,
             room: 0.0,
             count: 0,
+            pinned: 0,
             offset: 0.0,
             revealed: None,
         }
@@ -204,6 +294,7 @@ impl Side {
             },
             height: self.height,
             count: self.count,
+            pinned: self.pinned,
             offset: self.offset,
             can_resize: !self.is_narrow,
         }
@@ -236,9 +327,14 @@ impl Side {
         self.layout().at(Point::new(x, y))
     }
 
-    /// The tab at a height, or the closest one that shows.
-    pub fn tab_place(&self, y: f64) -> usize {
-        self.layout().place(y)
+    /// The tab at a point, or the closest one that shows.
+    pub fn tab_place(&self, x: f64, y: f64) -> usize {
+        self.layout().place(Point::new(x, y))
+    }
+
+    /// Where a tab is, also if the list has to scroll to it.
+    pub fn tab_area(&self, index: usize) -> Rect {
+        self.layout().tab(index)
     }
 
     /// Shows only the icons, or the names again.
@@ -309,8 +405,9 @@ impl Side {
     }
 
     /// Brings the active tab into sight when another one has become active or it has moved.
-    pub fn follow(&mut self, count: usize, active: usize) {
+    pub fn follow(&mut self, count: usize, pinned: usize, active: usize) {
         self.count = count;
+        self.pinned = pinned;
         self.offset = self.offset.min(self.layout().most());
         if self.revealed.replace(active) != Some(active) {
             self.offset = self.layout().reveal(active);
@@ -332,7 +429,9 @@ impl Side {
             is_clear: view.is_clear && !self.is_open,
             active: view.active,
             hovered: view.hovered.filter(of_side),
-            tabs: view.tabs.get(shown.clone()).unwrap_or_default().to_vec(),
+            tabs: (shown.iter())
+                .filter_map(|index| view.tabs.get(*index).cloned())
+                .collect(),
         };
         if self.drawn.as_ref() == Some(&drawn) {
             return;
@@ -357,9 +456,13 @@ impl Side {
         draw_lines(canvas, toggle.center(), PANEL, scale, colors.text);
 
         let list = layout.list();
-        canvas.clip(scaled(list, scale));
-        for (index, tab) in shown.zip(&drawn.tabs) {
+        let pins_stay = layout.pins_stay();
+        for (index, tab) in shown.into_iter().zip(&drawn.tabs) {
             let place = layout.tab(index);
+            let is_fixed = tab.is_pinned && pins_stay;
+            if !is_fixed {
+                canvas.clip(scaled(list, scale));
+            }
             let look = TabLook {
                 is_active: index == view.active,
                 is_hovered: matches!(drawn.hovered,
@@ -367,12 +470,24 @@ impl Side {
                 is_close_hovered: drawn.hovered == Some(Target::CloseTab(index)),
                 has_letter: true,
             };
-            if let Some(color) = look.back(colors) {
+            // Side by side, pinned tabs would look like loose icons without anything behind them.
+            let is_tile = tab.is_pinned && layout.can_resize;
+            let back = look.back(tab.color, colors);
+            let back = back.or(is_tile.then(|| colors.hover.multiply_alpha(0.25)));
+            if let Some(color) = back {
                 canvas.fill(&rounded(place, 7.0, scale), color);
             }
             draw_tab(canvas, fonts, colors, tab, place, look, scale);
+            if !is_fixed {
+                canvas.unclip();
+            }
         }
-        canvas.unclip();
+        let gap = layout.tops().1 - GAP / 2.0;
+        if (1..layout.count).contains(&layout.pinned) && (pins_stay || gap > list.y0) {
+            let y = if pins_stay { list.y0 - GAP / 2.0 } else { gap };
+            let line = Rect::new(PADDING + 4.0, y - 0.5, layout.width - PADDING - 4.0, y + 0.5);
+            canvas.fill(&scaled(line, scale), colors.hover);
+        }
         let most = layout.most();
         if most > 0.0 {
             let length = (list.height() * list.height() / (list.height() + most)).max(20.0);
@@ -441,6 +556,7 @@ mod tests {
             width,
             height: 500.0,
             count,
+            pinned: 0,
             offset,
             can_resize: width > NARROW,
         }
@@ -482,8 +598,67 @@ mod tests {
         let before = layout.offset;
         assert_eq!(layout.reveal(4), before);
         layout.offset = layout.most();
-        assert_eq!(layout.place(1000.0), 99);
-        assert_eq!(layout.place(-5.0), layout.shown().start);
+        assert_eq!(layout.place(Point::new(9.0, 1000.0)), 99);
+        assert_eq!(layout.place(Point::new(9.0, -5.0)), layout.shown()[0]);
+    }
+
+    #[test]
+    fn pinned_tabs() {
+        for (width, pinned, count, stay) in [
+            (WIDTH, 1, 3, true),
+            (WIDTH, 7, 9, true),
+            (WIDTH, 7, 7, true),
+            (NARROWEST, 5, 40, true),
+            (WIDTH, 60, 100, false),
+            (NARROW, 3, 40, true),
+            (NARROW, 20, 40, false),
+            (NARROW, 20, 20, false),
+        ] {
+            let mut layout = Layout {
+                pinned,
+                ..layout(width, count, 0.0)
+            };
+            assert_eq!(layout.pins_stay(), stay);
+            assert!(layout.new_tab().y1 <= layout.height);
+            for index in (0..count).chain((0..count).rev()) {
+                layout.offset = layout.reveal(index);
+                assert!((0.0..=layout.most()).contains(&layout.offset));
+                let (area, tab) = (layout.tabs(), layout.tab(index));
+                assert!(area.y0 <= tab.y0 && tab.y1 <= area.y1);
+                assert!(tab.x0 >= PADDING && tab.x1 <= width - PADDING + 0.01);
+                assert_eq!(layout.at(tab.center()), Some(Target::Tab(index)));
+                assert!(layout.shown().contains(&index));
+                if index < pinned {
+                    assert!(close_button(tab).is_none());
+                }
+            }
+            // Wherever the list is, no tab is over another.
+            for step in 0..=10 {
+                layout.offset = layout.most() * f64::from(step) / 10.0;
+                for index in (0..pinned).filter(|_| stay) {
+                    let tab = layout.tab(index);
+                    assert!(HEADER <= tab.y0 && tab.y1 <= layout.list().y0);
+                    assert_eq!(layout.at(tab.center()), Some(Target::Tab(index)));
+                }
+                for y in 0..500 {
+                    for x in [10.0, width / 2.0, width - 10.0] {
+                        let point = Point::new(x, f64::from(y));
+                        if let Some(Target::Tab(index)) = layout.at(point) {
+                            let tab = layout.tab(index).inset(2.0);
+                            assert!(tab.y0 <= point.y && point.y <= tab.y1);
+                        }
+                    }
+                }
+            }
+        }
+        // Beside the last one of a row that is not full there is nothing.
+        let layout = Layout {
+            pinned: 1,
+            ..layout(WIDTH, 2, 0.0)
+        };
+        let beside = Point::new(WIDTH - 20.0, layout.tab(0).center().y);
+        assert_eq!(layout.at(beside), Some(Target::Side));
+        assert_eq!(layout.place(beside), 0);
     }
 
     #[test]
@@ -492,11 +667,12 @@ mod tests {
             width: 1.0,
             height: 0.0,
             count: 0,
+            pinned: 0,
             offset: 0.0,
             can_resize: true,
         };
         assert_eq!(layout.at(Point::new(0.0, 0.0)), None);
-        assert_eq!(layout.place(3.0), 0);
+        assert_eq!(layout.place(Point::new(0.0, 3.0)), 0);
         assert!(layout.shown().is_empty());
         assert!(layout.new_tab().width() >= 0.0);
     }

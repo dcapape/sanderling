@@ -107,6 +107,17 @@ addEventListener("load", async () => {
     const open = await tabs.query({ url: runtime.getURL("page.html*") });
     return open.length === 1 && (await tabs.query({ url: runtime.getURL("other.html") })).length === 0;
   });
+  await check("pinned tabs", async () => {
+    const news = [];
+    const listener = (id, change) => "pinned" in change && news.push(change.pinned);
+    tabs.onUpdated.addListener(listener);
+    const pinned = await tabs.update({ pinned: true });
+    const found = await tabs.query({ pinned: true });
+    const ordinary = await tabs.update(pinned.id, { pinned: false });
+    await until(() => news.length === 2);
+    tabs.onUpdated.removeListener(listener);
+    return pinned.pinned && found.length === 1 && !ordinary.pinned && news.join() === "true,false" || news.join();
+  });
   await check("changing the address", () => {
     const before = location.href;
     history.replaceState(null, "", `${location.pathname}?changed`);

@@ -952,10 +952,8 @@
       ZoomSettingsMode: { AUTOMATIC: "automatic", MANUAL: "manual", DISABLED: "disabled" },
       ZoomSettingsScope: { PER_ORIGIN: "per-origin", PER_TAB: "per-tab" },
       // Tabs stay in their window.
-      onAttached: new Event(),
-      onDetached: new Event(),
       ...remote("tabs", ["query", "get", "getCurrent", "create", "update", "remove", "reload", "detectLanguage", "goBack", "goForward", "duplicate", "getZoom", "setZoom", "captureVisibleTab"]),
-      ...eventsOf("tabs", ["onCreated", "onUpdated", "onActivated", "onRemoved", "onReplaced", "onMoved", "onHighlighted", "onZoomChange"]),
+      ...eventsOf("tabs", ["onCreated", "onUpdated", "onActivated", "onRemoved", "onReplaced", "onMoved", "onAttached", "onDetached", "onHighlighted", "onZoomChange"]),
       sendMessage(tab, message, ...rest) {
         const [[options], callback] = splitCallback(rest);
         const target = { tab, frame: options?.frameId ?? null, document: options?.documentId ?? null };

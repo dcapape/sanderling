@@ -1932,6 +1932,22 @@ impl ResourceCache {
         }
     }
 
+    /// Sanderling: those of these images that are there. The pixels are not copied.
+    pub fn export_images(&self, keys: &[ImageKey]) -> Vec<(ImageKey, ImageDescriptor, ImageData)> {
+        keys.iter()
+            .filter_map(|key| {
+                let image = self.resources.image_templates.get(*key)?;
+                let data = match &image.data {
+                    CachedImageData::Raw(bytes) => ImageData::Raw(bytes.clone()),
+                    CachedImageData::External(external) => ImageData::External(*external),
+                    // Servo has neither of these.
+                    CachedImageData::Blob | CachedImageData::Snapshot => return None,
+                };
+                Some((*key, image.descriptor, data))
+            })
+            .collect()
+    }
+
     pub fn clear_namespace(&mut self, namespace: IdNamespace) {
         self.clear_images(|k| k.0 == namespace);
 

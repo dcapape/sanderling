@@ -222,6 +222,22 @@ impl WebViewRenderer {
         }
     }
 
+    /// Sanderling: goes on with another painter, see `moving`.
+    pub(crate) fn enter(
+        &mut self,
+        refresh_driver: Rc<BaseRefreshDriver>,
+        webrender_document: DocumentId,
+        pinch_zoom_property_binding_key: PropertyBindingKey<LayoutTransform>,
+    ) {
+        self.refresh_driver = refresh_driver;
+        self.webrender_document = webrender_document;
+        self.pinch_zoom_property_binding_key = pinch_zoom_property_binding_key;
+        // Whoever moved the page has stopped scrolling.
+        self.glide.stop();
+        self.glide.is_observing = false;
+        self.pending_scroll_zoom_events.clear();
+    }
+
     fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
         Painter::hit_test_at_point_with_api_and_document(
             webrender_api,

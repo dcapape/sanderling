@@ -311,6 +311,11 @@ pub trait ImageCache: Sync + Send {
     /// fonts of the page.
     fn inline_svg_options(&self) -> Arc<usvg::Options<'static>>;
 
+    /// Sanderling: makes a picture that an `<image>` in an inline `<svg>` has fetched known to the
+    /// drawing library, for as long as something else keeps it. Returns the address that stands for
+    /// it in an [`InlineSvgSource`], or nothing if this is no picture that the library can draw.
+    fn add_inline_svg_picture(&self, picture: &Arc<Vec<u8>>) -> Option<String>;
+
     /// Sanderling: forgets an inline `<svg>`.
     fn remove_inline_svg(&self, id: &Uuid);
 }

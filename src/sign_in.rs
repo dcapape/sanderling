@@ -48,6 +48,11 @@ pub struct SignIn {
 }
 
 impl SignIn {
+    /// For asking again in another window.
+    pub fn into_request(self) -> AuthenticationRequest {
+        self.request
+    }
+
     pub fn new(
         page: WebViewId,
         request: AuthenticationRequest,

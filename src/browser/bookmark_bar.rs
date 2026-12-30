@@ -25,6 +25,7 @@ use crate::menu::{Menu, Row, Sign};
 use crate::overlay::Room;
 use crate::picture;
 use crate::private;
+use crate::session::SavedTab;
 use crate::strip::{self, BookmarkView, BookmarksView, DropPlace, Target};
 use crate::tabs::TabId;
 
@@ -341,7 +342,12 @@ impl Browser {
     fn open_all(&mut self, folder: &Place) {
         let first = self.tabs.count();
         for (url, title) in self.pages(folder) {
-            self.tabs.open_later(url, title);
+            self.tabs.open_later(SavedTab {
+                url,
+                title,
+                color: None,
+                is_pinned: false,
+            });
         }
         self.tabs.activate(first);
     }
@@ -991,7 +997,7 @@ impl Browser {
 }
 
 fn icon_text(page: &WebView) -> Option<String> {
-    picture::to_text(&*page.favicon()?)
+    picture::to_text(&*page.favicon()?, picture::SMALL)
 }
 
 /// Without icons, which extensions do not get.

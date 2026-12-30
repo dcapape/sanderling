@@ -23,6 +23,7 @@ mod tracing;
 
 mod glide;
 mod held_frames;
+mod moving;
 mod paint;
 mod painter;
 mod pinch_zoom;

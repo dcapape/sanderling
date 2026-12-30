@@ -23,7 +23,7 @@ use crate::prim_store::rectangle::RectanglePrim;
 use crate::render_api::CaptureBits;
 #[cfg(feature = "replay")]
 use crate::render_api::CapturedDocument;
-use crate::render_api::{MemoryReport, TransactionMsg, ResourceUpdate, ApiMsg, FrameMsg, ClearCache, DebugCommand};
+use crate::render_api::{ExportRequest, MemoryReport, TransactionMsg, ResourceUpdate, ApiMsg, FrameMsg, ClearCache, DebugCommand};
 use crate::clip::{ClipIntern, PolygonIntern, ClipStoreScratchBuffer};
 use crate::filterdata::FilterDataIntern;
 #[cfg(any(feature = "capture", feature = "replay"))]
@@ -1363,6 +1363,11 @@ impl RenderBackend {
             }
             SceneBuilderResult::FlushComplete(tx) => {
                 tx.send(()).ok();
+            }
+            SceneBuilderResult::Export(request) => {
+                let ExportRequest { images, mut exported, tx, .. } = *request;
+                exported.images = self.resource_cache.export_images(&images);
+                tx.send(exported).ok();
             }
             SceneBuilderResult::ExternalEvent(evt) => {
                 self.notifier.external_event(evt);

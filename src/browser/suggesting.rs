@@ -165,6 +165,23 @@ impl Browser {
         }
     }
 
+    /// Pinned tabs show nothing but an icon, also before their pages have loaded.
+    pub(super) fn find_pinned_icons(&self) {
+        let mut hosts = self.tabs.pinned_without_icon();
+        hosts.sort();
+        hosts.dedup();
+        hosts.retain(|host| match self.page_icons.get(host) {
+            Some(Some(icon)) => {
+                self.tabs.set_pinned_icon(host, icon);
+                false
+            }
+            _ => true,
+        });
+        if let Some(history) = self.history.as_ref().filter(|_| !hosts.is_empty()) {
+            history.borrow().find_icons(hosts);
+        }
+    }
+
     /// Takes the list away, and what it has put into the address bar. Returns whether there was
     /// one.
     pub(super) fn close_suggestions(&mut self) -> bool {
@@ -343,21 +360,29 @@ impl Browser {
         {
             self.window.request_redraw();
         }
+        self.tabs.set_pinned_icon(&host, &icon);
         self.page_icons.insert(host, Some(icon));
     }
 
-    /// Keeps the icon of a page that has been opened, once for each host.
+    /// Keeps the icon of a page that has been opened, once for each host, or again if a larger one
+    /// comes. What was kept before may be smaller than what is kept now.
     pub(super) fn keep_page_icon(&mut self, url: &Url, page: &WebView) {
         let Some(host) = history::host(url.as_str()) else {
             return;
         };
-        let is_known = matches!(self.page_icons.get(host), Some(Some(_)));
-        if is_known || !self.keeps_history() {
+        if !self.keeps_history() {
             return;
         }
         let Some(icon) = page.favicon() else { return };
-        if let (Some(text), Some(history)) = (picture::to_text(&icon), &self.history) {
+        let size = picture::kept_size(&icon, picture::LARGE);
+        if self.kept_icons.get(host).is_some_and(|kept| *kept >= size) {
+            return;
+        }
+        if let Some(history) = &self.history
+            && let Some(text) = picture::to_text(&icon, picture::LARGE)
+        {
             history.borrow().keep_icon(host.to_owned(), text);
+            self.kept_icons.insert(host.to_owned(), size);
         }
         if let Some(small) = picture::favicon(&icon, self.icon_size()) {
             self.show_page_icon(host.to_owned(), Arc::new(small));
@@ -416,6 +441,7 @@ impl Browser {
         if let Some(history) = &self.history {
             history.borrow_mut().clear(last);
             self.page_icons.clear();
+            self.kept_icons.clear();
             self.servo.site_data_manager().forget_machine_code();
         }
     }

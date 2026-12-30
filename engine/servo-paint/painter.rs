@@ -36,7 +36,7 @@ use profile_traits::time_profile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{GenericReceiver, GenericSharedMemory};
+use servo_base::generic_channel::GenericReceiver;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_config::{opts, pref};
@@ -45,16 +45,17 @@ use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 use webrender::{
-    ClearCache, DebugCommand, MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks,
-    SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
+    AddFont, ClearCache, DebugCommand, MemoryReport, ONE_TIME_USAGE_HINT, RenderApi,
+    RenderBackendHooks, ResourceUpdate, SceneBuilderHooks, ShaderPrecacheFlags, Transaction,
+    UploadMethod,
 };
 use webrender_api::units::{
     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, Checkpoint, ColorF, DirtyRect,
-    DisplayListPayload, DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalImageData,
-    ExternalImageId, ExternalImageType, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
+    DisplayListPayload, DocumentId, DynamicProperties, Epoch as WebRenderEpoch,
+    ExternalImageId, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
     FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData,
     ImageDescriptor, ImageKey, NativeFontHandle, NotificationHandler, NotificationRequest,
     PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey, PropertyValue,
@@ -138,6 +139,10 @@ pub(crate) struct Painter {
     /// The ID of this painter.
     pub(crate) painter_id: PainterId,
 
+    /// Sanderling: other painters with which pages here have started. This one has the fonts of
+    /// those too, see `moving`.
+    pub(crate) fonts_of: FxHashSet<PainterId>,
+
     /// Our [`WebViewRenderer`]s, one for every `WebView`.
     pub(crate) webview_renderers: FxHashMap<WebViewId, WebViewRenderer>,
 
@@ -155,14 +160,14 @@ pub(crate) struct Painter {
     last_frame_progress: Cell<Instant>,
 
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
-    refresh_driver: Rc<BaseRefreshDriver>,
+    pub(crate) refresh_driver: Rc<BaseRefreshDriver>,
 
     /// Changed for Sanderling: for waking up when a page has been held for too long.
     timer_refresh_driver: Rc<TimerRefreshDriver>,
     event_loop_waker: Box<dyn EventLoopWaker>,
 
     /// A [`RefreshDriverObserver`] for WebView content animations.
-    animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
+    pub(crate) animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
 
     /// The WebRender [`RenderApi`] interface used to communicate with WebRender.
     pub(crate) webrender_api: RenderApi,
@@ -214,19 +219,19 @@ pub(crate) struct Painter {
     /// A cache that stores data for all animating images uploaded to WebRender. This is used
     /// for animated images, which only need to update their offset in the data. Changed for
     /// Sanderling: with the size of the data.
-    animation_image_cache: FxHashMap<ImageKey, (ImageData, usize)>,
+    pub(crate) animation_image_cache: FxHashMap<ImageKey, (ImageData, usize)>,
 
     /// Sanderling: images whose memory belongs to a page process as well.
-    shared_images: SharedImages,
+    pub(crate) shared_images: SharedImages,
 
     /// Sanderling: which of [`Self::shared_images`] each image uses now.
-    shared_image_ids: FxHashMap<ImageKey, ExternalImageId>,
+    pub(crate) shared_image_ids: FxHashMap<ImageKey, ExternalImageId>,
 
-    external_image_id_manager: WebRenderExternalImageIdManager,
+    pub(crate) external_image_id_manager: WebRenderExternalImageIdManager,
 
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
-    web_content_animator: WebContentAnimator,
+    pub(crate) web_content_animator: WebContentAnimator,
 
     /// A counter used to generate new property binding keys for [`WebView`]s.
     property_binding_key_counter: Cell<u64>,
@@ -386,6 +391,7 @@ impl Painter {
         let mut painter = Painter {
             painter_id,
             embedder_to_constellation_sender,
+            fonts_of: Default::default(),
             webview_renderers: Default::default(),
             rendering_context,
             left: 0,
@@ -427,7 +433,7 @@ impl Painter {
         painter
     }
 
-    fn generate_property_binding_key<T>(&self) -> PropertyBindingKey<T> {
+    pub(crate) fn generate_property_binding_key<T>(&self) -> PropertyBindingKey<T> {
         let value = self.property_binding_key_counter.get();
         self.property_binding_key_counter
             .update(|counter| counter + 1);
@@ -1001,7 +1007,7 @@ impl Painter {
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
-    fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
+    pub(crate) fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
         // Every display list needs a pipeline, but we'd like to choose one that is unlikely
         // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
         // dummy pipeline, so we choose (0, 1).
@@ -1585,22 +1591,12 @@ impl Painter {
         };
 
         self.release_shared_image(txn, key);
-        let id = self
-            .external_image_id_manager
-            .next_id(WebRenderImageHandlerType::Shared);
-        self.shared_images.insert(id, data);
-        self.shared_image_ids.insert(key, id);
-        Some(ImageData::External(ExternalImageData {
-            id,
-            channel_index: 0,
-            image_type: ExternalImageType::Buffer,
-            normalized_uvs: false,
-        }))
+        Some(self.share_image(key, Arc::new(data)))
     }
 
     /// Sanderling: stop using the memory of an image once WebRender has finished the frames that
     /// were built before `txn`.
-    fn release_shared_image(&mut self, txn: &mut Transaction, key: ImageKey) {
+    pub(crate) fn release_shared_image(&mut self, txn: &mut Transaction, key: ImageKey) {
         let Some(id) = self.shared_image_ids.remove(&key) else {
             return;
         };
@@ -1719,11 +1715,13 @@ impl Painter {
     pub(crate) fn add_font(
         &mut self,
         font_key: FontKey,
-        data: Arc<GenericSharedMemory>,
+        data: Arc<Vec<u8>>,
         index: u32,
     ) {
         let mut transaction = Transaction::new();
-        transaction.add_raw_font(font_key, (**data).into(), index);
+        transaction.update_resources(vec![ResourceUpdate::AddFont(AddFont::Raw(
+            font_key, data, index,
+        ))]);
         self.send_transaction(transaction);
     }
 
@@ -2125,7 +2123,49 @@ pub(crate) struct FrameDelayer {
     waiting_pipelines: FxHashSet<PipelineId>,
 }
 
+/// Sanderling: what a [`FrameDelayer`] knows about the canvases of a page.
+#[derive(Default)]
+pub(crate) struct MovedCanvases {
+    epochs: Vec<(ImageKey, Epoch)>,
+    pending: Vec<(ImageKey, SmallVec<[Epoch; 2]>)>,
+    drawn_ahead: Vec<ImageKey>,
+    waiting_pipelines: Vec<PipelineId>,
+    has_pending_frame: bool,
+}
+
 impl FrameDelayer {
+    /// Sanderling: takes away what belongs to a page that goes to another painter.
+    pub(crate) fn take_canvases(
+        &mut self,
+        images: &[ImageKey],
+        pipelines: &FxHashSet<PipelineId>,
+    ) -> MovedCanvases {
+        let mut moved = MovedCanvases::default();
+        for key in images {
+            moved.epochs.extend(self.image_epochs.remove_entry(key));
+            moved
+                .pending
+                .extend(self.pending_canvas_images.remove_entry(key));
+            moved.drawn_ahead.extend(self.drawn_ahead.take(key));
+        }
+        moved.waiting_pipelines = self
+            .waiting_pipelines
+            .extract_if(|pipeline_id| pipelines.contains(pipeline_id))
+            .collect();
+        moved.has_pending_frame = self.pending_frame && !moved.pending.is_empty();
+        // Whoever takes the page away asks for a frame anyway.
+        self.pending_frame &= self.is_waiting();
+        moved
+    }
+
+    pub(crate) fn put_canvases(&mut self, moved: MovedCanvases) {
+        self.image_epochs.extend(moved.epochs);
+        self.pending_canvas_images.extend(moved.pending);
+        self.drawn_ahead.extend(moved.drawn_ahead);
+        self.waiting_pipelines.extend(moved.waiting_pipelines);
+        self.pending_frame |= moved.has_pending_frame;
+    }
+
     pub(crate) fn delete_image(&mut self, image_key: ImageKey) {
         self.image_epochs.remove(&image_key);
         self.pending_canvas_images.remove(&image_key);

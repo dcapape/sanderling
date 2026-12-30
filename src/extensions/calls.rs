@@ -117,6 +117,8 @@ impl Extensions {
         let asleep = self
             .environment()
             .and_then(|environment| environment.tabs.asleep(tab.id()));
+        let is_pinned = (self.environment())
+            .is_some_and(|environment| environment.tabs.is_pinned(tab.id()));
         let size = tab.size();
         let mut details = json!({
             "id": self.tab_id(tab.id()),
@@ -125,7 +127,7 @@ impl Extensions {
             "active": is_active,
             "highlighted": is_active,
             "selected": is_active,
-            "pinned": false,
+            "pinned": is_pinned,
             "audible": false,
             "mutedInfo": { "muted": false },
             "discarded": asleep.is_some(),
@@ -496,7 +498,13 @@ impl Installed {
                 let url = self.address(&details["url"])?;
                 let url = url.unwrap_or_else(blank);
                 let active = details["active"].as_bool().unwrap_or(true);
-                answer(describe(&extensions.open_tab(url, active)?))
+                let tab = extensions.open_tab(url, active)?;
+                if details["pinned"] == true
+                    && let Some(environment) = extensions.environment()
+                {
+                    environment.tabs.set_pinned(tab.id(), true)?;
+                }
+                answer(describe(&tab))
             }
             "update" => {
                 let tab = tab_or_active()?;
@@ -506,6 +514,10 @@ impl Installed {
                 if details["active"] == true || details["highlighted"] == true {
                     let environment = extensions.environment().ok_or("There are no tabs.")?;
                     environment.tabs.activate(tab.id())?;
+                }
+                if let Some(is_pinned) = details["pinned"].as_bool() {
+                    let environment = extensions.environment().ok_or("There are no tabs.")?;
+                    environment.tabs.set_pinned(tab.id(), is_pinned)?;
                 }
                 answer(describe(&tab))
             }

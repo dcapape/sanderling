@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<title>Pictures of drawings and SVG files</title>
+<style>
+  body { margin: 0; background: white }
+  .box { position: absolute; top: 0; width: 60px; height: 60px }
+</style>
+<svg class="box" style="left: 0" viewBox="0 0 10 10"><image href="picture.png" width="10" height="10"/></svg>
+<script>
+  // Green on the left, and on the right the picture that is not to be seen.
+  const file = address => `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+      width="60" height="60"><rect width="30" height="60" fill="#0f0"/>
+      <image href="${address}" xlink:href="${address}" x="30" width="30" height="60" preserveAspectRatio="none"/></svg>`;
+
+  // Shows the file as an image, and reads the place of the picture through a canvas. Canvases do not
+  // draw SVG files yet, so for now the image on the page tells more.
+  async function read(address, left) {
+    const image = new Image();
+    image.className = 'box';
+    image.style.left = `${left}px`;
+    document.body.append(image);
+    image.src = address;
+    await new Promise((done, fail) => { image.onload = done; image.onerror = fail });
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 60;
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0, 60, 60);
+    return [...context.getImageData(45, 30, 1, 1).data].join();
+  }
+
+  async function check(address) {
+    const text = file(address);
+    const data = `data:image/svg+xml,${encodeURIComponent(text)}`;
+    const blob = URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }));
+    const results = [];
+    for (const [source, left] of [[data, 300], [blob, 400]]) {
+      results.push(await read(source, left).catch(error => `failed ${error}`));
+    }
+    const background = document.createElement('div');
+    background.className = 'box';
+    background.style.cssText = `left: 100px; background: url("${data}")`;
+    document.body.append(background);
+    // An SVG file inside an inline drawing.
+    document.body.insertAdjacentHTML('beforeend',
+        '<svg class="box" style="left: 200px" viewBox="0 0 60 60"><image width="60" height="60"/></svg>');
+    document.querySelector('svg:last-of-type image').setAttribute('href', data);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.title = `done ${results.join(' | ')}`;
+    }));
+  }
+</script>

@@ -5,16 +5,20 @@ use std::time::Instant;
 use servo::DevicePoint;
 use vello_cpu::kurbo::Rect;
 
-use super::Browser;
+use super::{Browser, DOUBLE_CLICK};
 use super::bookmark_bar::Choice;
+use super::windows::Wish;
 use crate::menu::Row;
 use crate::notice::Notice;
-use crate::session::Saved;
+use crate::session::{Saved, Session};
 use crate::strip::Target;
 use crate::tabs::TabId;
 
 /// The mouse has to move this far before it takes a tab along.
 const DRAG_START: f32 = 6.0;
+
+/// How many other windows the menu offers for a tab.
+const MOST_WINDOWS: usize = 6;
 
 /// What can be done with a tab.
 #[derive(Clone, Copy)]
@@ -22,16 +26,23 @@ pub enum TabAction {
     New,
     Reload,
     Duplicate,
+    Pin(bool),
     Close,
     CloseOthers,
     CloseRight,
+    /// To another window, or a new one.
+    MoveTo(Option<u64>),
 }
 
 /// A tab that the mouse is pressed on.
 pub struct TabDrag {
     tab: TabId,
     start: DevicePoint,
+    /// Where on the tab that was, before scaling.
+    grip: (f64, f64),
     is_moving: bool,
+    /// Whether letting go opens a window for it, where the tab cannot go with the mouse.
+    is_out: bool,
 }
 
 impl Browser {
@@ -39,43 +50,102 @@ impl Browser {
         if index != self.tabs.active_index() {
             self.tabs.activate(index);
         }
-        self.tab_drag = self.tabs.id_at(index).map(|tab| TabDrag {
+        let tab = self.tabs.id_at(index);
+        // The first click has chosen the tab at once, without waiting for a second.
+        let is_second = self.tab_press.take().is_some_and(|(before, at, place)| {
+            Some(before) == tab && at.elapsed() < DOUBLE_CLICK && self.is_close_to(place)
+        });
+        if is_second {
+            self.tabs.change_color(index);
+        } else {
+            self.tab_press = tab.map(|tab| (tab, Instant::now(), self.cursor));
+        }
+        let grip = self.grip(index);
+        self.tab_drag = tab.map(|tab| TabDrag {
             tab,
             start: self.cursor,
+            grip,
             is_moving: false,
+            is_out: false,
         });
     }
 
-    /// Moves the tab along with the mouse, past the others.
+    /// Moves the tab along with the mouse, past the others or out of the window.
     pub(super) fn drag_tab(&mut self) {
         let cursor = self.cursor;
         let scale = self.window.scale_factor();
+        let Some(drag) = &self.tab_drag else {
+            return;
+        };
+        let (tab, start, grip) = (drag.tab, drag.start, drag.grip);
+        let moved = cursor - start;
+        let has_moved = moved.length() > DRAG_START * scale as f32;
+        let is_out = self.is_pulled_out(start, has_moved);
+        if is_out && self.start_travel(tab, grip) {
+            self.tab_drag = None;
+            return;
+        }
+        if is_out && self.tabs.count() == 1 {
+            self.tab_drag = None;
+            self.pressed = None;
+            // This fails only where the system cannot do it.
+            let _ = self.window.drag_window();
+            return;
+        }
+        // At the side, pinned tabs can be next to each other.
+        let is_pinned = (self.tabs.index_of(tab)).is_some_and(|index| self.tabs.is_pinned(index));
+        let along = match (self.side.is_some(), is_pinned) {
+            (true, false) => moved.y.abs(),
+            (true, true) => moved.x.abs().max(moved.y.abs()),
+            (false, _) => moved.x.abs(),
+        };
         let Some(drag) = &mut self.tab_drag else {
             return;
         };
-        let moved = cursor - drag.start;
-        let moved = if self.side.is_some() {
-            moved.y
-        } else {
-            moved.x
-        };
-        drag.is_moving |= moved.abs() > DRAG_START * scale as f32;
-        if !drag.is_moving {
+        drag.is_out = is_out;
+        drag.is_moving |= along > DRAG_START * scale as f32;
+        if !drag.is_moving || is_out {
             return;
         }
-        let Some(from) = self.tabs.index_of(drag.tab) else {
+        if self.tabs.index_of(tab).is_none() {
             self.tab_drag = None;
             return;
-        };
-        let to = match &self.side {
+        }
+        self.put_under_mouse(tab, cursor);
+    }
+
+    /// The place in the row or the list of tabs that is at a point on the window.
+    pub(super) fn place_under(&self, cursor: DevicePoint) -> usize {
+        let scale = self.window.scale_factor();
+        match &self.side {
             Some(side) => {
                 let top = f64::from(self.tabs.strip_height());
-                side.tab_place((f64::from(cursor.y) - top) / scale)
+                let y = (f64::from(cursor.y) - top) / scale;
+                side.tab_place(f64::from(cursor.x) / scale, y)
             }
             None => self.with_view(|view, _| view.tab_place(f64::from(cursor.x) / scale)),
-        };
-        if to != from {
+        }
+    }
+
+    pub(super) fn put_under_mouse(&mut self, tab: TabId, cursor: DevicePoint) {
+        let to = self.place_under(cursor);
+        if let Some(from) = self.tabs.index_of(tab)
+            && from != to
+        {
             self.tabs.move_tab(from, to);
+        }
+    }
+
+    /// The button of the mouse is up.
+    pub(super) fn release_tab(&mut self) {
+        if let Some(drag) = self.tab_drag.take()
+            && drag.is_out
+        {
+            self.shared.wish(Wish::MoveTab {
+                tab: drag.tab,
+                from: self.id,
+                to: None,
+            });
         }
     }
 
@@ -99,10 +169,26 @@ impl Browser {
             rows.push(Row::separator());
             rows.push(action("Reload", TabAction::Reload, has_url));
             rows.push(action("Duplicate", TabAction::Duplicate, has_url));
+            rows.push(if self.tabs.is_pinned(index) {
+                action("Unpin", TabAction::Pin(false), true)
+            } else {
+                action("Pin", TabAction::Pin(true), has_url)
+            });
+            rows.push(Row::separator());
+            rows.push(action("Move to new window", TabAction::MoveTo(None), count > 1));
+            let others = self.shared.windows.list().into_iter();
+            for (id, tabs) in others.filter(|(id, _)| *id != self.id).take(MOST_WINDOWS) {
+                let label = format!("Move to window with “{}”", short(&tabs.title()));
+                let choice = Choice::Tab(TabAction::MoveTo(Some(id)), tab);
+                rows.push(Row::new(&label, choice));
+            }
             rows.push(Row::separator());
             rows.push(action("Close (Ctrl+W)", TabAction::Close, true));
-            rows.push(action("Close others", TabAction::CloseOthers, count > 1));
-            let has_right = index + 1 < count;
+            // Pinned tabs stay.
+            let pinned = self.tabs.pinned_count();
+            let has_others = (pinned..count).any(|other| other != index);
+            rows.push(action("Close others", TabAction::CloseOthers, has_others));
+            let has_right = pinned.max(index + 1) < count;
             rows.push(action(
                 if self.side.is_some() {
                     "Close those below"
@@ -165,23 +251,37 @@ impl Browser {
             }
             TabAction::Duplicate => {
                 if let Some(url) = self.tabs.url_at(index) {
+                    let is_pinned = self.tabs.is_pinned(index);
                     self.tabs.open(Some(url), true);
-                    self.tabs.move_tab(self.tabs.count() - 1, index + 1);
+                    self.tabs.set_pinned(self.tabs.count() - 1, is_pinned);
+                    self.tabs.move_tab(self.tabs.active_index(), index + 1);
                 }
             }
+            TabAction::Pin(is_pinned) => self.tabs.set_pinned(index, is_pinned),
             TabAction::Close => self.tabs.close(index),
             TabAction::CloseOthers => {
                 self.tabs.activate(index);
                 self.close_from(index + 1);
-                for _ in 0..index {
-                    self.tabs.close(0);
+                for other in (self.tabs.pinned_count()..index).rev() {
+                    self.tabs.close(other);
+                }
+            }
+            TabAction::MoveTo(to) => {
+                if let Some(tab) = tab {
+                    self.shared.wish(Wish::MoveTab {
+                        tab,
+                        from: self.id,
+                        to,
+                    });
                 }
             }
             TabAction::CloseRight => self.close_from(index + 1),
         }
     }
 
+    /// Closes a tab and all after it, except for pinned ones.
     fn close_from(&mut self, first: usize) {
+        let first = first.max(self.tabs.pinned_count());
         for index in (first..self.tabs.count()).rev() {
             self.tabs.close(index);
         }
@@ -248,19 +348,35 @@ impl Browser {
     /// Only the tab that was in front loads now, and the others when they are looked at.
     pub(super) fn open_saved(&mut self, saved: Saved) {
         // The empty one that the browser has started with.
-        let is_unused = self.tabs.count() == 1 && self.tabs.url().is_none();
-        let first = self.tabs.count();
-        let count = saved.tabs.len();
-        for tab in saved.tabs {
-            self.tabs.open_later(tab.url, tab.title);
+        let index = self.tabs.active_index();
+        let is_unused = self.tabs.count() == self.tabs.pinned_count() + 1
+            && !self.tabs.is_pinned(index)
+            && self.tabs.url().is_none();
+        let unused = self.tabs.id_at(index).filter(|_| is_unused);
+        let active = saved.active.min(saved.tabs.len() - 1);
+        let ids: Vec<_> = (saved.tabs.into_iter())
+            .map(|tab| self.tabs.open_later(tab))
+            .collect();
+        if let Some(index) = self.tabs.index_of(ids[active]) {
+            self.tabs.activate(index);
         }
-        self.tabs.activate(first + saved.active.min(count - 1));
-        if is_unused {
-            self.tabs.close(0);
+        if let Some(unused) = unused.and_then(|unused| self.tabs.index_of(unused)) {
+            self.tabs.close(unused);
         }
+        self.find_pinned_icons();
         for other in saved.others {
             self.open_saved_window(other);
         }
+    }
+
+    /// Opens the pinned tabs of the last time. Their pages load when they are looked at, so this is
+    /// safe after a crash too, and costs no memory.
+    pub(super) fn open_pinned(&mut self) {
+        let pinned = self.session.as_mut().map(Session::pinned);
+        for tab in pinned.unwrap_or_default() {
+            self.tabs.open_later(tab);
+        }
+        self.find_pinned_icons();
     }
 
     /// After a crash the tabs do not come back by themselves, because one of them may be why.
@@ -280,5 +396,14 @@ impl Browser {
             Target::Tab(index) | Target::CloseTab(index) => Some(index),
             _ => None,
         }
+    }
+}
+
+/// The start of a title, for a menu.
+fn short(title: &str) -> String {
+    const LONGEST: usize = 28;
+    match title.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", title[..end].trim_end()),
+        None => title.to_owned(),
     }
 }

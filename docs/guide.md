@@ -42,13 +42,19 @@ If Sanderling is started while it runs, the new link opens in the running window
 | F11 | full screen |
 | Ctrl+Shift+W | close the window |
 
-Ctrl or the middle button opens a link in a new tab, also in a frame. Tabs can be dragged, and a right click on one has the rest, also for Ctrl+Tab to go through the tabs in order (`tabs_in_order` in `settings.json`). Copied links keep the letters of all languages, except in the name of the site, where letters that look alike could mislead.
+Ctrl or the middle button opens a link in a new tab, also in a frame. Tabs can be dragged, also to other windows, and a right click on one has the rest, also for Ctrl+Tab to go through the tabs in order (`tabs_in_order` in `settings.json`). Copied links keep the letters of all languages, except in the name of the site, where letters that look alike could mislead.
+
+Drag a tab away from the others, and it gets a window of its own. Drop it among the tabs of another window, and it goes there. A window with a single tab moves along when that is dragged, and becomes a tab where you drop it. The page goes on as it is, with its film, its sign-in and what you have typed; Escape puts the tab back. "Move to new window" and "Move to window with …" in the menu of a tab do the same, which is the only way to another window on Linux with Wayland: it tells no program where its windows are. Private and normal windows do not mix. The code is in `src/browser/moving_tabs.rs` and `engine/servo-paint/moving.rs`.
+
+A double click on a tab gives it a color, and each further one the next of ten; after the last it looks as before. The colors come back with the tabs. They are in `src/tab_color.rs`.
 
 Sanderling is light or dark as the system is. "Light or dark" in the settings chooses one of them instead (`appearance` in `settings.json`, `"light"` or `"dark"`). It counts for the browser's own interface and for pages that have a dark version (`prefers-color-scheme`); pages without one stay as they are, unless an extension such as Dark Reader changes them. `src/appearance.rs` finds out what the system is set to.
 
 The tabs are up in the frame of the window, which Sanderling draws by itself. The free part next to them moves the window, a double click there makes it as large as the screen, and a right click opens the menu of the window. What is behind the window shows through that frame, blurred, on Windows 11 (since version 22H2, while "Transparency effects" are on in the settings of Windows) and on macOS. "Title bar of the system" on the settings page brings back the system's own frame (`system_frame` in `settings.json`), on Windows and macOS from the next start. The frame is in `src/frame.rs`.
 
 "Show tabs at the side" in the menu of a tab puts the tabs into a list at the left. Its right edge can be dragged, and the button at its top leaves only the icons; the names then show while the mouse is there. `vertical_tabs`, `narrow_tabs` and `tabs_width` in `settings.json` keep that. The list is in `src/side.rs`.
+
+"Pin" in the menu of a tab makes it small, with only its icon, and puts it in front of the others, at the top or above the list at the side. A dot under the icon says that the page has changed its title, as mail and chats do for something new. Pinned tabs come back at every start, also without the rest of the last time, and load when you look at them. "Close others" and the like leave them alone. Extensions can pin tabs too (`pinned` in `chrome.tabs`).
 
 Printing shows the sheets first, as they will come out. It uses the styles that a page has for `print`, and leaves backgrounds out unless "Backgrounds" is ticked. `src/printing.rs` describes how it works. The printer, the paper and that choice are remembered (`printer`, `paper` and `print_backgrounds` in `settings.json`). Linux needs CUPS (`lp`) for printers, but not for PDFs. `sanderling --pdf page.pdf https://example.com` saves a page as a PDF without opening a window.
 

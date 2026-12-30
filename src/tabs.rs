@@ -25,12 +25,14 @@ use winit::dpi::PhysicalSize;
 
 use crate::browser::DragAnswer;
 use crate::full_screen_note;
+use crate::history;
 use crate::no_sandbox;
 use crate::on_screen;
 use crate::picture;
 use crate::session::{Saved, SavedTab};
 use crate::settings_page;
 use crate::strip::{self, TabView};
+use crate::tab_color::TabColor;
 use crate::window::Window;
 
 /// How long after a click a page that goes elsewhere is taken to follow it.
@@ -187,13 +189,15 @@ enum Sleep {
 pub struct TabId(u64);
 
 #[derive(Default)]
-struct Tab {
+pub struct Tab {
     id: TabId,
     /// None until there is something to show, so that an empty tab costs nothing.
     webview: Option<WebView>,
     url: Option<Url>,
     title: String,
     icon: Option<Arc<Pixmap>>,
+    /// What the user has given it by double clicks.
+    color: Option<TabColor>,
     is_loading: bool,
     /// Whether another page is to come, whatever the one that is there does.
     is_leaving: bool,
@@ -209,6 +213,8 @@ struct Tab {
     has_page: bool,
     /// Whether its page loads only once the tab is chosen.
     is_waiting: bool,
+    /// Whether it is one of the small ones that stay in front of the others.
+    is_pinned: bool,
     sleep: Sleep,
     /// When the tab was left. None while it is the active one.
     left_at: Option<Instant>,
@@ -320,8 +326,8 @@ pub struct Tabs {
     recent: RefCell<Vec<TabId>>,
     /// The tabs that Ctrl+Tab goes through while Ctrl is held, and where it is.
     cycle: RefCell<Option<(Vec<TabId>, usize)>>,
-    /// Addresses of closed tabs and when they were closed, the latest last.
-    closed: RefCell<Vec<(Url, Instant)>>,
+    /// Closed tabs and when they were closed, the latest last.
+    closed: RefCell<Vec<(SavedTab, Instant)>>,
     /// Pages whose tabs have closed. They are dropped once Servo is not in the middle of
     /// something.
     leaving: RefCell<Vec<WebView>>,
@@ -494,7 +500,10 @@ impl Tabs {
 
     /// What it takes to open the same tabs again.
     pub fn saved(&self) -> Saved {
-        let mut saved = Saved::default();
+        let mut saved = Saved {
+            is_open: self.count() > 0,
+            ..Saved::default()
+        };
         for (index, tab) in self.tabs.borrow().iter().enumerate() {
             if index == self.active.get() {
                 saved.active = saved.tabs.len();
@@ -504,7 +513,12 @@ impl Tabs {
             // Passwords do not belong on the disk.
             let _ = url.set_password(None);
             let title = name(tab);
-            saved.tabs.push(SavedTab { url, title });
+            saved.tabs.push(SavedTab {
+                url,
+                title,
+                color: tab.color,
+                is_pinned: tab.is_pinned,
+            });
         }
         saved
     }
@@ -514,12 +528,9 @@ impl Tabs {
     pub fn saved_before_closing(&self) -> Saved {
         let mut saved = self.saved();
         if self.count() == 0
-            && let Some((url, _)) = self.closed.borrow().last()
+            && let Some((tab, _)) = self.closed.borrow().last()
         {
-            saved.tabs.push(SavedTab {
-                url: url.clone(),
-                title: String::new(),
-            });
+            saved.tabs.push(tab.clone());
         }
         saved
     }
@@ -541,9 +552,13 @@ impl Tabs {
             .map(|tab| TabView {
                 title: name(tab),
                 icon: tab.icon.clone(),
+                color: tab.color,
                 is_loading: tab.is_loading || tab.is_asking(),
                 can_stop: tab.can_stop(),
                 progress: tab.progress(),
+                is_pinned: tab.is_pinned,
+                // Its title does not show, so something has to say that it has changed.
+                has_news: tab.is_pinned && tab.is_lively && tab.left_at.is_some(),
             })
             .collect()
     }
@@ -609,17 +624,21 @@ impl Tabs {
     }
 
     /// Opens a tab after the others whose page loads only once the tab is chosen.
-    pub fn open_later(&self, url: Url, title: String) {
+    pub fn open_later(&self, tab: SavedTab) -> TabId {
         let tab = Tab {
-            url: Some(url),
-            title,
+            url: Some(tab.url),
+            title: tab.title,
+            color: tab.color.and_then(TabColor::known),
+            is_pinned: tab.is_pinned,
             is_waiting: true,
             ..Tab::default()
         };
-        self.add(self.count(), tab, false);
+        self.add(self.count(), tab, false)
     }
 
-    fn add(&self, index: usize, tab: Tab, activate: bool) {
+    /// Puts a tab as close to a place as it can be. See `allowed_place`.
+    fn add(&self, index: usize, tab: Tab, activate: bool) -> TabId {
+        let index = self.allowed_place(tab.is_pinned, index);
         if let Some(webview) = &tab.webview {
             // It starts out on top of the others.
             webview.hide();
@@ -627,7 +646,8 @@ impl Tabs {
         let mut tab = tab;
         tab.left_at = Some(Instant::now());
         self.last_id.set(self.last_id.get() + 1);
-        tab.id = TabId(self.last_id.get());
+        let id = TabId(self.last_id.get());
+        tab.id = id;
         let is_first = self.count() == 0;
         self.tabs.borrow_mut().insert(index, tab);
         if index <= self.active.get() && !is_first {
@@ -637,6 +657,7 @@ impl Tabs {
             self.activate(index);
         }
         self.is_changed.set(true);
+        id
     }
 
     /// Prepares a page with everything but its address.
@@ -1155,7 +1176,14 @@ impl Tabs {
             if closed.len() == CLOSED_LIMIT {
                 closed.remove(0);
             }
-            closed.push((url, Instant::now()));
+            let tab = SavedTab {
+                url,
+                // The page has its own again soon.
+                title: String::new(),
+                color: tab.color,
+                is_pinned: tab.is_pinned,
+            };
+            closed.push((tab, Instant::now()));
         }
         if let Some(webview) = tab.webview {
             self.leave(webview);
@@ -1199,7 +1227,12 @@ impl Tabs {
             }
             return self.close(index);
         }
-        let tab = std::mem::take(tab);
+        let empty = Tab {
+            color: tab.color,
+            is_pinned: tab.is_pinned,
+            ..Tab::default()
+        };
+        let tab = std::mem::replace(tab, empty);
         drop(tabs);
         if let Some(webview) = tab.webview {
             self.leave(webview);
@@ -1209,16 +1242,47 @@ impl Tabs {
         }
     }
 
-    /// Puts a tab in another place.
+    pub fn colors(&self) -> Vec<Option<TabColor>> {
+        self.tabs.borrow().iter().map(|tab| tab.color).collect()
+    }
+
+    pub fn set_color(&self, index: usize, color: Option<TabColor>) {
+        if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
+            tab.color = color.and_then(TabColor::known);
+            self.is_changed.set(true);
+            self.window.request_redraw();
+        }
+    }
+
+    /// Gives a tab the next colour, or none after the last.
+    pub fn change_color(&self, index: usize) {
+        let color = self.colors().get(index).copied().flatten();
+        self.set_color(index, TabColor::after(color));
+    }
+
+    /// Puts a tab in another place. Pinned tabs stay among each other, and so do the rest.
     pub fn move_tab(&self, from: usize, to: usize) {
         let count = self.count();
         if from >= count || to >= count {
             return;
         }
+        let pinned = self.pinned_count();
+        let to = if from < pinned {
+            to.min(pinned - 1)
+        } else {
+            to.max(pinned)
+        };
+        if to != from {
+            self.put(from, to, from < pinned);
+        }
+    }
+
+    fn put(&self, from: usize, to: usize, is_pinned: bool) {
         let active = self.id_at(self.active.get());
         {
             let mut tabs = self.tabs.borrow_mut();
-            let tab = tabs.remove(from);
+            let mut tab = tabs.remove(from);
+            tab.is_pinned = is_pinned;
             tabs.insert(to, tab);
         }
         if let Some(active) = active.and_then(|active| self.index_of(active)) {
@@ -1228,6 +1292,59 @@ impl Tabs {
         self.window.request_redraw();
     }
 
+    /// How many tabs are pinned. They are the first ones.
+    pub fn pinned_count(&self) -> usize {
+        let tabs = self.tabs.borrow();
+        tabs.iter().take_while(|tab| tab.is_pinned).count()
+    }
+
+    pub fn is_pinned(&self, index: usize) -> bool {
+        index < self.pinned_count()
+    }
+
+    /// The closest place to `index` where a tab that is not here yet can go.
+    pub fn allowed_place(&self, is_pinned: bool, index: usize) -> usize {
+        let pinned = self.pinned_count();
+        if is_pinned {
+            index.min(pinned)
+        } else {
+            index.clamp(pinned, self.count())
+        }
+    }
+
+    /// Pins a tab, after the others that are, or makes it the first of the ordinary ones.
+    pub fn set_pinned(&self, index: usize, is_pinned: bool) {
+        if index >= self.count() || self.is_pinned(index) == is_pinned {
+            return;
+        }
+        let pinned = self.pinned_count();
+        let to = if is_pinned { pinned } else { pinned - 1 };
+        self.put(index, to, is_pinned);
+        let webview = self.tabs.borrow()[to].webview.clone();
+        if let Some(webview) = webview {
+            self.extensions.tab_pinned(&webview, is_pinned);
+        }
+    }
+
+    /// The hosts of pinned tabs whose pages have not loaded yet, and that have no icon.
+    pub fn pinned_without_icon(&self) -> Vec<String> {
+        let tabs = self.tabs.borrow();
+        let tabs = tabs.iter().filter(|tab| tab.is_pinned && lacks_icon(tab));
+        tabs.filter_map(|tab| Some(history::host(tab.url.as_ref()?.as_str())?.to_owned()))
+            .collect()
+    }
+
+    /// Gives pinned tabs the icon of their host, until their pages load and have their own.
+    pub fn set_pinned_icon(&self, host: &str, icon: &Arc<Pixmap>) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            let url = tab.url.as_ref().map(Url::as_str);
+            if tab.is_pinned && lacks_icon(tab) && url.and_then(history::host) == Some(host) {
+                tab.icon = Some(icon.clone());
+                self.is_changed.set(true);
+            }
+        }
+    }
+
     /// When the last of the closed tabs that can come back was closed.
     pub fn last_closed(&self) -> Option<Instant> {
         self.closed.borrow().last().map(|(_, at)| *at)
@@ -1235,8 +1352,11 @@ impl Tabs {
 
     pub fn reopen(&self) {
         let closed = self.closed.borrow_mut().pop();
-        if let Some((url, _)) = closed {
-            self.open(Some(url), true);
+        if let Some((tab, _)) = closed {
+            self.open(Some(tab.url), true);
+            self.set_color(self.active.get(), tab.color);
+            // It is after all the others.
+            self.set_pinned(self.active.get(), tab.is_pinned);
         }
     }
 
@@ -2020,11 +2140,95 @@ impl extensions::Tabs for Tabs {
         Ok(())
     }
 
+    fn is_pinned(&self, tab: WebViewId) -> bool {
+        let index = self.index(tab);
+        index.is_some_and(|index| Tabs::is_pinned(self, index))
+    }
+
+    fn set_pinned(&self, tab: WebViewId, is_pinned: bool) -> Result<(), String> {
+        let index = self.index(tab).ok_or("There is no such tab.")?;
+        Tabs::set_pinned(self, index, is_pinned);
+        Ok(())
+    }
+
     fn open_popup(&self, extension_id: &str) -> Result<(), String> {
         *self.popup_wanted.borrow_mut() = Some(extension_id.to_owned());
         self.window.request_redraw();
         Ok(())
     }
+}
+
+/// Taking tabs to other windows.
+impl Tabs {
+    pub fn webview_of(&self, id: TabId) -> Option<WebViewId> {
+        let index = self.index_of(id)?;
+        Some(self.tabs.borrow()[index].webview.as_ref()?.id())
+    }
+
+    /// Its page goes to another window, and the question of the system would stay with this one.
+    pub fn cancel_passkeys_of(&self, page: WebViewId) {
+        let news = PasskeyNews::Cancelled(page);
+        self.passkey_news.borrow_mut().push(news);
+    }
+
+    /// Takes a tab out, for [`Self::put_tab`] of another window. Its page goes on. Not to be called
+    /// while Servo is running a delegate.
+    pub fn take_tab(&self, id: TabId) -> Option<Tab> {
+        let index = self.index_of(id)?;
+        let mut tab = self.tabs.borrow_mut().remove(index);
+        // The one that opened it stays here.
+        tab.opener = None;
+        if let Some(webview) = &tab.webview {
+            webview.notify_input_event(servo::InputEvent::MouseLeftViewport(
+                MouseLeftViewportEvent::default(),
+            ));
+            let page = webview.id();
+            if self.print_request.get() == Some(page) {
+                self.print_request.set(None);
+            }
+            self.new_icons
+                .borrow_mut()
+                .retain(|(_, webview)| webview.id() != page);
+            webview.hide();
+        }
+        self.link.take();
+        let active = self.active.get();
+        if index < active {
+            self.active.set(active - 1);
+        } else if index == active && self.count() > 0 {
+            self.activate(active.min(self.count() - 1));
+        }
+        self.is_changed.set(true);
+        self.window.request_redraw();
+        Some(tab)
+    }
+
+    /// Takes in a tab of another window, and shows it.
+    pub fn put_tab(&self, index: usize, tab: Tab) -> Option<TabId> {
+        let this = self.this.upgrade()?;
+        if let Some(webview) = &tab.webview {
+            webview.move_to(self.area.clone(), this);
+            webview.set_hidpi_scale_factor(Scale::new(self.window.page_scale() as f32));
+            webview.notify_theme_change(self.theme.get());
+            webview.resize(self.page_size());
+        }
+        let id = self.add(index.min(self.count()), tab, true);
+        self.window.request_redraw();
+        Some(id)
+    }
+
+    /// Hands the addresses of closed tabs to the window that the last tab has gone to.
+    pub fn hand_closed_to(&self, other: &Self) {
+        let mut closed = other.closed.borrow_mut();
+        closed.extend(self.closed.take());
+        closed.sort_by_key(|(_, at)| *at);
+        let surplus = closed.len().saturating_sub(CLOSED_LIMIT);
+        closed.drain(..surplus);
+    }
+}
+
+fn lacks_icon(tab: &Tab) -> bool {
+    tab.is_waiting && tab.icon.is_none()
 }
 
 /// What a tab is called.

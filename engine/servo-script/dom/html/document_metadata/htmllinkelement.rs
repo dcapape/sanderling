@@ -800,18 +800,24 @@ impl HTMLLinkElement {
             return Some(0);
         }
         let sizes = String::from(element.get_string_attribute(&local_name!("sizes")));
-        if sizes.trim().eq_ignore_ascii_case("any") {
-            return Some(4);
+        let type_ = String::from(element.get_string_attribute(&local_name!("type")));
+        if sizes.trim().eq_ignore_ascii_case("any") ||
+            type_.trim().eq_ignore_ascii_case("image/svg+xml")
+        {
+            return Some(7);
         }
         let size = sizes
             .split_ascii_whitespace()
             .filter_map(|size| size.split(['x', 'X']).next()?.parse::<u32>().ok())
             .max();
         Some(match size {
-            // Sharp on every screen, and small.
-            Some(32..=64) => 5,
-            Some(65..=128) => 3,
-            Some(129..) => 1,
+            // The start page needs 32 to 64 pixels, depending on the screen. These are sharp on
+            // every one, and still small files.
+            Some(64..=128) => 8,
+            Some(48..=63) => 6,
+            Some(129..=256) => 5,
+            Some(32..=47) => 4,
+            Some(257..) => 1,
             None => 3,
             Some(_) => 2,
         })

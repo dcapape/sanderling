@@ -64,6 +64,18 @@ pub(crate) struct ScreenshotTaker {
 }
 
 impl ScreenshotTaker {
+    /// Sanderling: for a page that goes to another painter.
+    pub(crate) fn take_requests(&self, webview_id: WebViewId) -> Vec<ScreenshotRequest> {
+        let mut requests = self.requests.borrow_mut();
+        requests
+            .extract_if(.., |request| request.webview_id == webview_id)
+            .collect()
+    }
+
+    pub(crate) fn put_requests(&self, requests: Vec<ScreenshotRequest>) {
+        self.requests.borrow_mut().extend(requests);
+    }
+
     pub(crate) fn request_screenshot(
         &self,
         webview_id: WebViewId,

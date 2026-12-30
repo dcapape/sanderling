@@ -348,6 +348,29 @@ impl WebView {
         self.inner().rendering_context.clone()
     }
 
+    /// Added for Sanderling: shows this [`WebView`] in another context from now on, with another
+    /// delegate. The page goes on as it was, and only hears of it if its size changes. The context
+    /// has to have its size already.
+    ///
+    /// Not to be called by a [`WebViewDelegate`].
+    pub fn move_to(
+        &self,
+        rendering_context: Rc<dyn RenderingContext>,
+        delegate: Rc<dyn WebViewDelegate>,
+    ) {
+        let (id, servo) = {
+            let mut inner = self.inner_mut();
+            inner.rendering_context = rendering_context.clone();
+            inner.delegate = delegate;
+            (inner.id, inner.servo.clone())
+        };
+        servo.paint_mut().move_webview(id, rendering_context);
+        // The new window can be on another screen.
+        if let Some(geometry) = self.delegate().screen_geometry(self.clone()) {
+            servo.paint().set_screen_size(id, geometry.size.to_f32());
+        }
+    }
+
     /// Get the load status for the page that is currently loading or loaded in this [`WebView`].
     ///
     /// The embedder can use [`WebViewDelegate::notify_load_status_changed`] to subscribe

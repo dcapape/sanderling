@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::create_dir_all;
 use std::rc::Rc;
+use std::sync::Arc;
 #[cfg(feature = "webgl")]
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,12 +24,15 @@ use euclid::{Scale, Size2D};
 use image::RgbaImage;
 use log::{debug, warn};
 use paint_api::rendering_context::RenderingContext;
-use paint_api::{PaintMessage, PaintProxy, WebRenderExternalImageIdManager, WebViewTrait};
+use paint_api::{
+    ImageUpdate, PaintMessage, PaintProxy, WebRenderExternalImageIdManager, WebViewTrait,
+};
 use profile_traits::mem::{
     ProcessReports, ProfilerRegistration, Report, ReportKind, perform_memory_report,
 };
 use profile_traits::path;
 use profile_traits::time::{self as profile_time};
+use rustc_hash::FxHashMap;
 use servo_base::generic_channel::{self, GenericSender, RoutedReceiver};
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 #[cfg(feature = "webgl")]
@@ -36,6 +40,7 @@ use servo_canvas_traits::webgl::WebGLThreads;
 use servo_config::pref;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use servo_geometry::DeviceIndependentPixel;
+use smallvec::SmallVec;
 use style_traits::CSSPixel;
 #[cfg(feature = "webgl")]
 use webgl::WebGLComm;
@@ -111,6 +116,17 @@ pub struct Paint {
     /// All of the [`Painters`] for this [`Paint`]. Each [`Painter`] handles painting to
     /// a single [`RenderingContext`].
     painters: Vec<Rc<RefCell<Painter>>>,
+
+    /// Sanderling: where pages are that are not with the painter that they started with any more.
+    /// They stay here after they have closed, for the messages about them that are on their way.
+    moved_webviews: FxHashMap<WebViewId, PainterId>,
+
+    /// Sanderling: the page for which each image key was made.
+    image_owners: RefCell<FxHashMap<ImageKey, WebViewId>>,
+
+    /// Sanderling: the number of the next key for pages that started with a painter. They go on
+    /// needing keys when it is gone and they are with another one.
+    next_keys: RefCell<FxHashMap<PainterId, u32>>,
 
     /// A [`PaintProxy`] which can be used to allow other parts of Servo to communicate
     /// with this [`Paint`].
@@ -215,6 +231,9 @@ impl Paint {
         };
         Rc::new(RefCell::new(Paint {
             painters: Default::default(),
+            moved_webviews: Default::default(),
+            image_owners: Default::default(),
+            next_keys: Default::default(),
             paint_proxy: state.paint_proxy,
             event_loop_waker: state.event_loop_waker,
             shutdown_state: state.shutdown_state,
@@ -255,6 +274,7 @@ impl Paint {
 
         let painter = Painter::new(rendering_context.clone(), self);
         let painter_id = painter.painter_id;
+        self.next_keys.get_mut().insert(painter_id, 1);
         self.painters.push(Rc::new(RefCell::new(painter)));
 
         painter_id
@@ -279,6 +299,127 @@ impl Paint {
             let mut painter = painter.borrow_mut();
             !painter.is_empty() || !Rc::ptr_eq(&painter.rendering_context, rendering_context)
         });
+    }
+
+    /// Sanderling: the painter that has this page now.
+    fn painter_of(&self, webview_id: WebViewId) -> PainterId {
+        match self.moved_webviews.get(&webview_id) {
+            Some(painter_id) => *painter_id,
+            None => webview_id.into(),
+        }
+    }
+
+    /// Added for Sanderling: shows a page in another context from now on. It goes on as it was.
+    /// Not to be called while Servo is running a delegate.
+    pub fn move_webview(
+        &mut self,
+        webview_id: WebViewId,
+        rendering_context: Rc<dyn RenderingContext>,
+    ) {
+        if self.shutdown_state() != ShutdownState::NotShuttingDown {
+            return;
+        }
+        let old = self.painter_of(webview_id);
+        let new = self.register_rendering_context(rendering_context);
+        if old == new || self.maybe_painter(old).is_none() {
+            return;
+        }
+
+        // Fonts come first, as they can stay if there is nothing to move.
+        let first = webview_id.into();
+        if !self.painter(new).has_fonts_of(first) {
+            let fonts = self.painter(old).export_fonts(first);
+            self.painter_mut(new).add_fonts_of(first, fonts);
+        }
+        let images = self
+            .image_owners
+            .get_mut()
+            .iter()
+            .filter(|(_, owner)| **owner == webview_id)
+            .map(|(key, _)| *key)
+            .collect();
+        let Some(moved) = self.painter_mut(old).take_webview(webview_id, images) else {
+            return;
+        };
+        self.moved_webviews.insert(webview_id, new);
+        self.painter_mut(new).put_webview(webview_id, moved);
+        if self.painter_mut(old).is_empty() {
+            self.remove_painter(old);
+        }
+    }
+
+    /// Sanderling: all painters that have the fonts of pages that started with `first`.
+    fn painters_with_fonts_of(&self, first: PainterId) -> impl Iterator<Item = RefMut<'_, Painter>> {
+        self.painters
+            .iter()
+            .map(|painter| painter.borrow_mut())
+            .filter(move |painter| painter.has_fonts_of(first))
+    }
+
+    /// Sanderling: each image is with the painter that has its page now.
+    fn update_images(&self, painter_id: PainterId, updates: SmallVec<[ImageUpdate; 1]>) {
+        let mut owners = self.image_owners.borrow_mut();
+        // Nearly always.
+        if self.moved_webviews.is_empty() {
+            for update in &updates {
+                if let ImageUpdate::DeleteImage(key) = update {
+                    owners.remove(key);
+                }
+            }
+            if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
+                painter.update_images(updates);
+            }
+            return;
+        }
+
+        let mut by_painter: SmallVec<[(PainterId, SmallVec<[ImageUpdate; 1]>); 1]> =
+            SmallVec::new();
+        let mut is_redraw = false;
+        for update in updates {
+            let owner = match &update {
+                ImageUpdate::AddImage(key, ..) |
+                ImageUpdate::UpdateImage(key, ..) |
+                ImageUpdate::UpdateImageForAnimation(key, _) => owners.get(key).copied(),
+                ImageUpdate::DeleteImage(key) => owners.remove(key),
+                ImageUpdate::Redraw => {
+                    is_redraw = true;
+                    continue;
+                },
+            };
+            let painter_id = owner.map_or(painter_id, |owner| self.painter_of(owner));
+            match by_painter.iter_mut().find(|(id, _)| *id == painter_id) {
+                Some((_, updates)) => updates.push(update),
+                None => by_painter.push((painter_id, [update].into())),
+            }
+        }
+        for (painter_id, mut updates) in by_painter {
+            if is_redraw {
+                updates.push(ImageUpdate::Redraw);
+            }
+            if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
+                painter.update_images(updates);
+            }
+        }
+    }
+
+    /// Sanderling: a number for the key of an image or a font. None if there never was such a
+    /// painter.
+    fn next_key(&self, first: PainterId) -> Option<u32> {
+        let mut next_keys = self.next_keys.borrow_mut();
+        let next = next_keys.get_mut(&first)?;
+        let key = *next;
+        *next += 1;
+        Some(key)
+    }
+
+    fn generate_image_key(&self, webview_id: WebViewId) -> ImageKey {
+        let first: PainterId = webview_id.into();
+        let Some(number) = self.next_key(first) else {
+            return ImageKey::new(first.into(), 0);
+        };
+        let key = ImageKey::new(first.into(), number);
+        self.image_owners.borrow_mut().insert(key, webview_id);
+        key
     }
 
     fn remove_painter(&mut self, painter_id: PainterId) {
@@ -398,7 +539,7 @@ impl Paint {
                 pipeline_id,
                 animation_state,
             ) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.change_running_animations_state(
                         webview_id,
                         pipeline_id,
@@ -407,17 +548,17 @@ impl Paint {
                 }
             },
             PaintMessage::SetFrameTreeForWebView(webview_id, frame_tree) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.set_frame_tree_for_webview(&frame_tree);
                 }
             },
             PaintMessage::SetThrottled(webview_id, pipeline_id, throttled) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.set_throttled(webview_id, pipeline_id, throttled);
                 }
             },
             PaintMessage::PipelineExited(webview_id, pipeline_id, pipeline_exit_source) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
                 }
             },
@@ -425,7 +566,7 @@ impl Paint {
                 unreachable!("New WebRender frames should be handled in the caller.");
             },
             PaintMessage::SendInitialTransaction(webview_id, pipeline_id) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.send_initial_pipeline_transaction(webview_id, pipeline_id);
                 }
             },
@@ -435,7 +576,7 @@ impl Paint {
                 offset,
                 external_scroll_id,
             ) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.scroll_node_by_delta(
                         webview_id,
                         pipeline_id,
@@ -445,7 +586,7 @@ impl Paint {
                 }
             },
             PaintMessage::ScrollViewportByDelta(webview_id, delta) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.scroll_viewport_by_delta(webview_id, delta);
                 }
             },
@@ -454,13 +595,13 @@ impl Paint {
                 pipeline_id,
                 epoch,
             } => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.update_epoch(webview_id, pipeline_id, epoch);
                 }
             },
             PaintMessage::PainterNote(note) => painter_notes::receive(note),
             PaintMessage::VisibleAreaReport(webview_id, pipeline_id, visible_area) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_visible_area_report(webview_id, pipeline_id, visible_area);
                 }
             },
@@ -470,7 +611,7 @@ impl Paint {
                 display_list_info_receiver,
                 display_list_data_receiver,
             } => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_new_display_list(
                         webview_id,
                         display_list_descriptor,
@@ -479,7 +620,14 @@ impl Paint {
                     );
                 }
             },
-            PaintMessage::GenerateFrame(painter_ids) => {
+            PaintMessage::GenerateFrame(webview_ids) => {
+                let mut painter_ids: SmallVec<[PainterId; 1]> = SmallVec::new();
+                for webview_id in webview_ids {
+                    let painter_id = self.painter_of(webview_id);
+                    if !painter_ids.contains(&painter_id) {
+                        painter_ids.push(painter_id);
+                    }
+                }
                 for painter_id in painter_ids {
                     if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
                         painter.generate_frame_for_script();
@@ -496,9 +644,7 @@ impl Paint {
                 self.handle_generate_image_keys_for_pipeline(webview_id, pipeline_id);
             },
             PaintMessage::UpdateImages(painter_id, updates) => {
-                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
-                    painter.update_images(updates);
-                }
+                self.update_images(painter_id, updates);
             },
             PaintMessage::DelayNewFrameForCanvas(
                 webview_id,
@@ -506,22 +652,23 @@ impl Paint {
                 canvas_epoch,
                 image_keys,
             ) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.delay_new_frames_for_canvas(pipeline_id, canvas_epoch, image_keys);
                 }
             },
             PaintMessage::AddFont(painter_id, font_key, data, index) => {
                 debug_assert!(painter_id == font_key.into());
 
-                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
-                    painter.add_font(font_key, data, index);
+                let data = Arc::new((**data).to_vec());
+                for mut painter in self.painters_with_fonts_of(painter_id) {
+                    painter.add_font(font_key, data.clone(), index);
                 }
             },
             PaintMessage::AddSystemFont(painter_id, font_key, native_handle) => {
                 debug_assert!(painter_id == font_key.into());
 
-                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
-                    painter.add_system_font(font_key, native_handle);
+                for mut painter in self.painters_with_fonts_of(painter_id) {
+                    painter.add_system_font(font_key, native_handle.clone());
                 }
             },
             PaintMessage::AddFontInstance(
@@ -536,20 +683,20 @@ impl Paint {
                 debug_assert!(painter_id == font_key.into());
                 debug_assert!(painter_id == font_instance_key.into());
 
-                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
+                for mut painter in self.painters_with_fonts_of(painter_id) {
                     painter.add_font_instance(
                         font_instance_key,
                         font_key,
                         size,
                         flags,
                         platform_options,
-                        variations,
+                        variations.clone(),
                     );
                 }
             },
             PaintMessage::RemoveFonts(painter_id, keys, instance_keys) => {
-                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
-                    painter.remove_fonts(keys, instance_keys);
+                for mut painter in self.painters_with_fonts_of(painter_id) {
+                    painter.remove_fonts(keys.clone(), instance_keys.clone());
                 }
             },
             PaintMessage::GenerateFontKeys(
@@ -566,12 +713,12 @@ impl Paint {
                 );
             },
             PaintMessage::Viewport(webview_id, viewport_description) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.set_viewport_description(webview_id, viewport_description);
                 }
             },
             PaintMessage::ScreenshotReadinessReponse(webview_id, pipelines_and_epochs) => {
-                if let Some(painter) = self.maybe_painter(webview_id.into()) {
+                if let Some(painter) = self.maybe_painter(self.painter_of(webview_id)) {
                     painter.handle_screenshot_readiness_reply(webview_id, pipelines_and_epochs);
                 }
             },
@@ -579,7 +726,14 @@ impl Paint {
     }
 
     pub fn remove_webview(&mut self, webview_id: WebViewId) {
-        let painter_id = webview_id.into();
+        let painter_id = self.painter_of(webview_id);
+        // Of a page that has moved, the images still have to be found when they are deleted. Those
+        // of others are found without this.
+        if !self.moved_webviews.contains_key(&webview_id) {
+            self.image_owners
+                .get_mut()
+                .retain(|_, owner| *owner != webview_id);
+        }
 
         {
             let mut painter = self.painter_mut(painter_id);
@@ -664,7 +818,7 @@ impl Paint {
     fn handle_browser_message_while_shutting_down(&self, msg: PaintMessage) {
         match msg {
             PaintMessage::PipelineExited(webview_id, pipeline_id, pipeline_exit_source) => {
-                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
                 }
             },
@@ -697,17 +851,17 @@ impl Paint {
     }
 
     pub fn add_webview(&self, webview: Box<dyn WebViewTrait>, viewport_details: ViewportDetails) {
-        self.painter_mut(webview.id().into())
+        self.painter_mut(self.painter_of(webview.id()))
             .add_webview(webview, viewport_details);
     }
 
     pub fn show_webview(&self, webview_id: WebViewId) -> Result<(), UnknownWebView> {
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .set_webview_hidden(webview_id, false)
     }
 
     pub fn hide_webview(&self, webview_id: WebViewId) -> Result<(), UnknownWebView> {
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .set_webview_hidden(webview_id, true)
     }
 
@@ -719,7 +873,7 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .set_hidpi_scale_factor(webview_id, new_scale_factor);
     }
 
@@ -727,7 +881,7 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .resize_rendering_context(new_size);
     }
 
@@ -735,7 +889,7 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .set_screen_size(webview_id, new_size);
     }
 
@@ -743,17 +897,17 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .set_page_zoom(webview_id, new_zoom);
     }
 
     pub fn page_zoom(&self, webview_id: WebViewId) -> f32 {
-        self.painter(webview_id.into()).page_zoom(webview_id)
+        self.painter(self.painter_of(webview_id)).page_zoom(webview_id)
     }
 
     /// Render the WebRender scene to the active `RenderingContext`.
     pub fn render(&self, webview_id: WebViewId) {
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .render(&self.time_profiler_chan);
     }
 
@@ -862,7 +1016,7 @@ impl Paint {
         };
 
         log::info!("Saving WebRender capture to {capture_path:?}");
-        self.painter(webview_id.into())
+        self.painter(self.painter_of(webview_id))
             .webrender_api
             .save_capture(capture_path, CaptureBits::all());
     }
@@ -873,7 +1027,7 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return false;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .notify_input_event(webview_id, event)
     }
 
@@ -881,7 +1035,7 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .notify_scroll_event(webview_id, scroll, point);
     }
 
@@ -894,19 +1048,19 @@ impl Paint {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;
         }
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .adjust_pinch_zoom(webview_id, pinch_zoom_delta, center);
     }
 
     pub fn pinch_zoom(&self, webview_id: WebViewId) -> f32 {
-        self.painter(webview_id.into()).pinch_zoom(webview_id)
+        self.painter(self.painter_of(webview_id)).pinch_zoom(webview_id)
     }
 
     pub fn device_pixels_per_page_pixel(
         &self,
         webview_id: WebViewId,
     ) -> Scale<f32, CSSPixel, DevicePixel> {
-        self.painter_mut(webview_id.into())
+        self.painter_mut(self.painter_of(webview_id))
             .device_pixels_per_page_pixel(webview_id)
     }
 
@@ -920,7 +1074,7 @@ impl Paint {
         rect: Option<WebViewRect>,
         callback: Box<dyn FnOnce(Result<RgbaImage, ScreenshotCaptureError>) + 'static>,
     ) {
-        self.painter(webview_id.into())
+        self.painter(self.painter_of(webview_id))
             .request_screenshot(webview_id, rect, callback);
     }
 
@@ -930,7 +1084,7 @@ impl Paint {
         input_event_id: InputEventId,
         result: InputEventResult,
     ) {
-        if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+        if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
             painter.notify_input_event_handled(webview_id, input_event_id, result);
         }
     }
@@ -944,24 +1098,13 @@ impl Paint {
         webview_id: WebViewId,
         result_sender: GenericSender<ImageKey>,
     ) {
-        let painter_id = webview_id.into();
-        let image_key = self.maybe_painter(painter_id).map_or_else(
-            || ImageKey::new(painter_id.into(), 0),
-            |painter| painter.webrender_api.generate_image_key(),
-        );
-        let _ = result_sender.send(image_key);
+        let _ = result_sender.send(self.generate_image_key(webview_id));
     }
 
     /// Sanderling: as many as wanted, unless that is absurd. Without a painter they are useless,
     /// as above.
     fn generate_image_keys(&self, webview_id: WebViewId, count: usize) -> Vec<ImageKey> {
-        let painter_id = webview_id.into();
-        let painter = self.maybe_painter(painter_id);
-        let key = || match &painter {
-            Some(painter) => painter.webrender_api.generate_image_key(),
-            None => ImageKey::new(painter_id.into(), 0),
-        };
-        std::iter::repeat_with(key)
+        std::iter::repeat_with(|| self.generate_image_key(webview_id))
             .take(count.min(paint_api::MAX_IMAGE_KEYS))
             .collect()
     }
@@ -975,15 +1118,8 @@ impl Paint {
         webview_id: WebViewId,
         pipeline_id: PipelineId,
     ) {
-        let painter_id = webview_id.into();
-        let painter = self.maybe_painter(painter_id);
         let image_keys = (0..pref!(image_key_batch_size))
-            .map(|_| {
-                painter.as_ref().map_or_else(
-                    || ImageKey::new(painter_id.into(), 0),
-                    |painter| painter.webrender_api.generate_image_key(),
-                )
-            })
+            .map(|_| self.generate_image_key(webview_id))
             .collect();
 
         let _ = self.embedder_to_constellation_sender.send(
@@ -1002,22 +1138,12 @@ impl Paint {
         result_sender: GenericSender<(Vec<FontKey>, Vec<FontInstanceKey>)>,
         painter_id: PainterId,
     ) {
-        let painter = self.maybe_painter(painter_id);
+        let next_key = || self.next_key(painter_id).unwrap_or(0);
         let font_keys = (0..number_of_font_keys)
-            .map(|_| {
-                painter.as_ref().map_or_else(
-                    || FontKey::new(painter_id.into(), 0),
-                    |painter| painter.webrender_api.generate_font_key(),
-                )
-            })
+            .map(|_| FontKey::new(painter_id.into(), next_key()))
             .collect();
         let font_instance_keys = (0..number_of_font_instance_keys)
-            .map(|_| {
-                painter.as_ref().map_or_else(
-                    || FontInstanceKey::new(painter_id.into(), 0),
-                    |painter| painter.webrender_api.generate_font_instance_key(),
-                )
-            })
+            .map(|_| FontInstanceKey::new(painter_id.into(), next_key()))
             .collect();
 
         let _ = result_sender.send((font_keys, font_instance_keys));
@@ -1031,7 +1157,7 @@ impl Paint {
         pipeline_rect: PipelineRect,
     ) -> Option<DeviceRect> {
         Some(
-            self.maybe_painter(webview_id.into())?
+            self.maybe_painter(self.painter_of(webview_id))?
                 .webview_renderer(webview_id)?
                 .map_rect_to_device_pixel(pipeline_rect.pipeline_id, pipeline_rect.rect),
         )

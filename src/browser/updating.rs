@@ -13,7 +13,9 @@ use super::windows::{Shared, Wish};
 use super::{App, Browser};
 use crate::menu::Row;
 use crate::private;
+use crate::session::SavedTab;
 use crate::strip::{self, UpdateView};
+use crate::tab_color::TabColor;
 use crate::tabs::Tabs;
 use crate::updates::{Status, Updates};
 
@@ -22,7 +24,13 @@ use crate::updates::{Status, Updates};
 pub struct OpenTabs {
     /// None is an empty tab.
     tabs: Vec<(Option<Url>, String)>,
+    /// Those of the tabs, in the same order. Versions before colours do not have it.
+    #[serde(default)]
+    colors: Vec<Option<TabColor>>,
     active: usize,
+    /// How many of the first ones are pinned.
+    #[serde(default)]
+    pinned: usize,
     /// Those of the other windows.
     #[serde(default)]
     others: Vec<OpenTabs>,
@@ -32,7 +40,9 @@ impl OpenTabs {
     fn new(tabs: &Tabs) -> Self {
         Self {
             tabs: tabs.addresses(),
+            colors: tabs.colors(),
             active: tabs.active_index(),
+            pinned: tabs.pinned_count(),
             others: Vec::new(),
         }
     }
@@ -52,9 +62,23 @@ impl OpenTabs {
     pub fn open(self, tabs: &Tabs) -> Vec<Self> {
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         for (index, (url, title)) in self.tabs.into_iter().enumerate() {
+            let is_pinned = index < self.pinned;
+            let color = self.colors.get(index).copied().flatten();
             match url {
-                Some(url) if index != active => tabs.open_later(url, title),
-                url => _ = tabs.open(url, index == active),
+                Some(url) if index != active => {
+                    tabs.open_later(SavedTab {
+                        url,
+                        title,
+                        color,
+                        is_pinned,
+                    });
+                }
+                url => {
+                    tabs.open(url, index == active);
+                    // Those that are open so far were before it.
+                    tabs.set_color(tabs.count() - 1, color);
+                    tabs.set_pinned(tabs.count() - 1, is_pinned);
+                }
             }
         }
         self.others

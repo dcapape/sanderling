@@ -39,6 +39,7 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 
@@ -297,6 +298,17 @@ impl Writer {
                 },
                 "href" | "xlink:href" => {
                     let value = value.trim();
+                    if let Some(image) = element.downcast::<SVGImageElement>() &&
+                        image.fetches_picture()
+                    {
+                        // Without an address, the library leaves the element out.
+                        if let Some(address) = image.picture_for(self.root.as_deref()) &&
+                            written.insert("picture".to_owned())
+                        {
+                            _ = write!(self.xml, " xlink:href=\"{address}\"");
+                        }
+                        continue;
+                    }
                     if let Some(id) = value.strip_prefix('#') {
                         self.wanted.push(id.to_owned());
                     } else if &**element.local_name() == "use" {
@@ -400,7 +412,7 @@ impl Writer {
         let simple = match &**element.local_name() {
             "circle" => round(number("r"), number("r")),
             "ellipse" => round(number("rx"), number("ry")),
-            "rect" => number("width")
+            "rect" | "image" => number("width")
                 .zip(number("height"))
                 .map(|(width, height)| {
                     let (x, y) = (number("x").unwrap_or(0.), number("y").unwrap_or(0.));
@@ -429,7 +441,10 @@ impl Writer {
                 known.clear();
             }
             *known.entry(hash).or_insert_with(|| {
-                measure(&writer.xml, &usvg::Options::default()).unwrap_or_default()
+                let mut options = usvg::Options::default();
+                // Pictures count with their own size.
+                options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+                measure(&writer.xml, &options).unwrap_or_default()
             })
         })
     }
@@ -729,6 +744,7 @@ fn write_geometry(
         "circle" => &["cx", "cy", "r"],
         "ellipse" => &["cx", "cy", "rx", "ry"],
         "rect" => &["x", "y", "width", "height", "rx", "ry"],
+        "image" => &["x", "y", "width", "height"],
         _ => return,
     };
     for (name, longhand) in GEOMETRY {

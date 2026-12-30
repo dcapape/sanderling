@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<title>Pictures from files in drawings</title>
+<style>
+  body { margin: 0; background: white }
+  .box { position: absolute; top: 0; width: 60px; height: 60px }
+</style>
+<!-- 0: as the avatars on Reddit. -->
+<div class="box" style="left: 0"><div style="position: absolute; width: 100%; height: 100%; transform: translateY(-7%)">
+  <svg width="100%" height="100%" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" style="overflow: hidden">
+    <defs><clipPath id="57169e7abe0e6"><path d="M60 0L112 30V90L60 120L8 90V30Z"></path></clipPath></defs>
+    <image href="picture.png?1" alt="" clip-path="url(#57169e7abe0e6)" height="100%" width="100%"></image>
+  </svg>
+</div></div>
+<!-- 1: the older attribute, a drawing, and a size from a stylesheet. -->
+<svg class="box" style="left: 100px" viewBox="0 0 10 10"><image xlink:href="drawing.svg" style="width: 5px; height: 5px"/></svg>
+<!-- 2: in a pattern of another drawing. -->
+<svg width="0" height="0"><defs><pattern id="pattern" width="1" height="1"><image href="picture.png?2" width="60" height="60"/></pattern></defs></svg>
+<svg class="box" style="left: 200px"><rect width="60" height="60" fill="url(#pattern)"/></svg>
+<!-- 3: the script changes the address. -->
+<svg class="box" style="left: 300px" viewBox="0 0 10 10"><image id="changed" href="picture.png?3" width="10" height="10"/></svg>
+<!-- 4: from a document that fetches nothing. -->
+<svg class="box" style="left: 400px" viewBox="0 0 10 10" id="target"></svg>
+<!-- 5: there is no such picture. -->
+<svg class="box" style="left: 500px" viewBox="0 0 10 10"><image href="nothing.png" onload="missing = 'load'" onerror="missing = 'error'" width="10" height="10"/></svg>
+<!-- 6: the address is taken away again. -->
+<svg class="box" style="left: 600px" viewBox="0 0 10 10"><image id="removed" href="picture.png?6" width="10" height="10"/></svg>
+<script>
+  var missing = 'nothing';
+  const image = name => document.getElementById(name);
+  const next = (target, name) => new Promise(done => target.addEventListener(name, () => done(name), { once: true }));
+  const first = next(image('changed'), 'load');
+  // The page waits for the pictures, as for others.
+  const isEarly = Promise.race([next(window, 'load'), first.then(() => 'picture')]);
+  const other = new DOMParser().parseFromString(
+      '<svg xmlns="http://www.w3.org/2000/svg"><image href="picture.png?4" width="10" height="10"/></svg>', 'image/svg+xml');
+  (async () => {
+    const order = await isEarly;
+    await first;
+    const changed = next(image('changed'), 'load');
+    image('changed').setAttribute('href', 'blue.png');
+    await changed;
+    image('removed').removeAttribute('href');
+    const moved = other.querySelector('image');
+    const loaded = next(moved, 'load');
+    target.append(moved);
+    await loaded;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.title = `done ${order} ${missing}`;
+    }));
+  })();
+</script>

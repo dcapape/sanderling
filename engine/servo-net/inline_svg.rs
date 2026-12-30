@@ -15,10 +15,10 @@
 //! scripts leave time for another layout.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 
-use log::warn;
+use log::{debug, warn};
 use net_traits::image_cache::{
     InlineSvgBox, InlineSvgImage, InlineSvgSource, InlineSvgUpdate, SvgFit,
 };
@@ -60,6 +60,42 @@ pub(crate) struct InlineSvgs {
     keys: Mutex<SpareKeys>,
     webview_id: WebViewId,
     options: Arc<usvg::Options<'static>>,
+    pictures: InlineSvgPictures,
+}
+
+/// The addresses of pictures in [`InlineSvgPictures`] start with this.
+const PICTURE_SCHEME: &str = "sanderling-picture:";
+
+/// The files that `<image>` elements in inline `<svg>`s have fetched, by the addresses that stand
+/// for them. The elements own them. They can come from other sites, so only inline drawings may use
+/// them, whose pixels no script can read. SVG files must not: a script can draw those to a canvas.
+#[derive(Clone, Default)]
+pub(crate) struct InlineSvgPictures(Arc<Mutex<FxHashMap<String, Weak<Vec<u8>>>>>);
+
+impl InlineSvgPictures {
+    fn add(&self, picture: &Arc<Vec<u8>>) -> String {
+        // Nobody can guess it, so only the elements that fetched a picture can show it.
+        let address = format!("{PICTURE_SCHEME}{}", Uuid::new_v4());
+        debug!("A picture for inline drawings is {address}");
+        let mut pictures = self.0.lock();
+        pictures.retain(|_, picture| picture.strong_count() > 0);
+        pictures.insert(address.clone(), Arc::downgrade(picture));
+        address
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        address: &str,
+        options: &usvg::Options,
+    ) -> Option<usvg::ImageKind> {
+        let picture = self.0.lock().get(address)?.upgrade()?;
+        read_picture(picture, options)
+    }
+}
+
+/// Finds out by the contents what kind of picture this is, as servers often get it wrong.
+fn read_picture(picture: Arc<Vec<u8>>, options: &usvg::Options) -> Option<usvg::ImageKind> {
+    (options.image_href_resolver.resolve_data)("text/plain", picture, options)
 }
 
 #[derive(Default)]
@@ -85,6 +121,7 @@ impl InlineSvgs {
         paint_api: CrossProcessPaintApi,
         webview_id: WebViewId,
         options: Arc<usvg::Options<'static>>,
+        pictures: InlineSvgPictures,
     ) -> Self {
         Self {
             svgs: Default::default(),
@@ -92,7 +129,17 @@ impl InlineSvgs {
             keys: Default::default(),
             webview_id,
             options,
+            pictures,
         }
+    }
+
+    pub(crate) fn add_picture(&self, picture: &Arc<Vec<u8>>) -> Option<String> {
+        SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            read_picture(picture.clone(), &self.options).is_some()
+        }));
+        SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+        result.unwrap_or(false).then(|| self.pictures.add(picture))
     }
 
     pub(crate) fn options(&self) -> Arc<usvg::Options<'static>> {

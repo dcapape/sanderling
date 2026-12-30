@@ -17,6 +17,7 @@ use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::extension_moves::Moves;
+use super::moving_tabs::Travel;
 use super::updating::{OpenTabs, Restart};
 use super::{Browser, pop_ups};
 use crate::address;
@@ -26,7 +27,7 @@ use crate::private;
 use crate::session::Saved;
 use crate::settings::Settings;
 use crate::settings_page::Question;
-use crate::tabs::Tabs;
+use crate::tabs::{TabId, Tabs};
 use crate::text_size::TextSize;
 use crate::updates::Updates;
 use crate::usage::Usage;
@@ -79,6 +80,8 @@ pub struct Shared {
     pub are_settings_stale: Cell<bool>,
     /// Extensions on their way from other browsers.
     pub moves: Moves,
+    /// The tab that the mouse is taking from one window to another.
+    pub travelling: RefCell<Option<Travel>>,
 }
 
 pub enum Wish {
@@ -87,6 +90,12 @@ pub enum Wish {
     Private(Option<Url>),
     /// From a private window.
     Normal(Option<Url>),
+    /// The tab of a window goes to another one, or to a new one if that is None.
+    MoveTab {
+        tab: TabId,
+        from: u64,
+        to: Option<u64>,
+    },
     /// Into a new version, with the same tabs in the same windows.
     Restart,
 }
@@ -98,6 +107,8 @@ pub struct Start {
     pub url: Option<Url>,
     /// Tabs that come back.
     pub saved: Option<Saved>,
+    /// Whether it opens without any tab, for one that moves in right away.
+    pub is_for_tab: bool,
     /// Tabs from before a restart.
     pub reopened: Option<OpenTabs>,
     /// None for the first window.
@@ -213,7 +224,7 @@ impl Windows {
         self.current.set(id);
     }
 
-    fn list(&self) -> Vec<(u64, Rc<Tabs>)> {
+    pub fn list(&self) -> Vec<(u64, Rc<Tabs>)> {
         self.all.borrow().clone()
     }
 
@@ -274,6 +285,16 @@ impl extensions::Tabs for Windows {
         extensions::Tabs::close(&*tabs, tab)
     }
 
+    fn is_pinned(&self, tab: WebViewId) -> bool {
+        self.with_tab(tab)
+            .is_some_and(|(_, tabs)| extensions::Tabs::is_pinned(&*tabs, tab))
+    }
+
+    fn set_pinned(&self, tab: WebViewId, is_pinned: bool) -> Result<(), String> {
+        let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
+        extensions::Tabs::set_pinned(&*tabs, tab, is_pinned)
+    }
+
     /// In its window, which stays where it is.
     fn activate(&self, tab: WebViewId) -> Result<(), String> {
         let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
@@ -311,6 +332,7 @@ impl Browser {
         Start {
             url,
             saved,
+            is_for_tab: false,
             reopened: None,
             from: Some(Origin {
                 settings: self.settings.clone(),

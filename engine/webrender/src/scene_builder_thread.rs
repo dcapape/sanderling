@@ -4,11 +4,11 @@
 
 use api::{AsyncBlobImageRasterizer, BlobImageResult, DebugFlags, Parameter};
 use api::{DocumentId, PipelineId, ExternalEvent, BlobImageRequest};
-use api::{NotificationRequest, Checkpoint, IdNamespace, QualitySettings};
+use api::{Epoch, NotificationRequest, Checkpoint, IdNamespace, QualitySettings};
 use api::{GlyphDimensionRequest, GlyphIndexRequest};
 use api::channel::{unbounded_channel, single_msg_channel, Receiver, Sender};
 use api::units::*;
-use crate::render_api::{ApiMsg, FrameMsg, SceneMsg, ResourceUpdate, TransactionMsg, MemoryReport};
+use crate::render_api::{ApiMsg, FrameMsg, SceneMsg, ResourceUpdate, TransactionMsg, MemoryReport, ExportRequest};
 use crate::box_shadow::BoxShadow;
 use crate::prim_store::rectangle::RectanglePrim;
 #[cfg(feature = "capture")]
@@ -113,6 +113,8 @@ pub enum SceneBuilderRequest {
     SetFrameBuilderConfig(FrameBuilderConfig),
     SetParameter(Parameter),
     ReportMemory(Box<MemoryReport>, Sender<Box<MemoryReport>>),
+    /// Sanderling: see [`crate::RenderApi::export_pipelines`].
+    Export(Box<ExportRequest>),
     #[cfg(feature = "capture")]
     SaveScene(CaptureConfig),
     #[cfg(feature = "replay")]
@@ -128,6 +130,8 @@ pub enum SceneBuilderResult {
     Transactions(Vec<Box<BuiltTransaction>>, Option<Sender<SceneSwapResult>>),
     ExternalEvent(ExternalEvent),
     FlushComplete(Sender<()>),
+    /// Sanderling: with the display lists. The render backend adds the images.
+    Export(Box<ExportRequest>),
     DeleteDocument(DocumentId),
     ClearNamespace(IdNamespace),
     GetGlyphDimensions(GlyphDimensionRequest),
@@ -381,6 +385,22 @@ impl SceneBuilderThread {
                 Ok(SceneBuilderRequest::ReportMemory(mut report, tx)) => {
                     (*report) += self.report_memory();
                     tx.send(report).unwrap();
+                }
+                Ok(SceneBuilderRequest::Export(mut request)) => {
+                    if let Some(doc) = self.documents.get(&request.document_id) {
+                        for pipeline_id in std::mem::take(&mut request.pipelines) {
+                            let Some(pipeline) = doc.scene.pipelines.get(&pipeline_id) else {
+                                continue;
+                            };
+                            let epoch = doc.scene.pipeline_epochs.get(&pipeline_id);
+                            request.exported.display_lists.push((
+                                pipeline_id,
+                                epoch.copied().unwrap_or(Epoch(0)),
+                                pipeline.display_list.clone(),
+                            ));
+                        }
+                    }
+                    self.send(SceneBuilderResult::Export(request));
                 }
                 Ok(SceneBuilderRequest::SetFrameBuilderConfig(cfg)) => {
                     self.config = cfg;

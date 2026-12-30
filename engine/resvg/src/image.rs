@@ -170,6 +170,53 @@ mod raster_images {
         }
     }
 
+    /// How many pixels of a picture go into one that is drawn, in the direction of a side that is
+    /// `size` pixels long. `x` and `y` are where a step of one pixel in that direction leads.
+    fn pixels_per_pixel(x: f32, y: f32, size: u32) -> u32 {
+        // Numbers that are too large or not a number end up within the limits.
+        ((1.0 / x.hypot(y) + 0.01) as u32).clamp(1, size)
+    }
+
+    /// Makes one pixel of each block of `columns` times `rows`.
+    fn shrink(raster: &tiny_skia::Pixmap, columns: u32, rows: u32) -> Option<tiny_skia::Pixmap> {
+        let mut small = tiny_skia::Pixmap::new(
+            raster.width().div_ceil(columns),
+            raster.height().div_ceil(rows),
+        )?;
+        let (row_length, small_row_length) = (
+            raster.width() as usize * tiny_skia::BYTES_PER_PIXEL,
+            small.width() as usize * tiny_skia::BYTES_PER_PIXEL,
+        );
+        let block_length = columns as usize * tiny_skia::BYTES_PER_PIXEL;
+        let mut sums = vec![[0u64; 4]; small.width() as usize];
+        let blocks = raster.data().chunks(row_length * rows as usize);
+        for (lines, small_line) in blocks.zip(small.data_mut().chunks_mut(small_row_length)) {
+            sums.fill([0; 4]);
+            for line in lines.chunks_exact(row_length) {
+                for (sum, block) in sums.iter_mut().zip(line.chunks(block_length)) {
+                    for pixel in block.chunks_exact(tiny_skia::BYTES_PER_PIXEL) {
+                        for (sum, value) in sum.iter_mut().zip(pixel) {
+                            *sum += u64::from(*value);
+                        }
+                    }
+                }
+            }
+            let line_count = lines.len() / row_length;
+            let widths = lines[..row_length]
+                .chunks(block_length)
+                .map(|block| block.len() / tiny_skia::BYTES_PER_PIXEL);
+            let pixels = small_line.chunks_exact_mut(tiny_skia::BYTES_PER_PIXEL);
+            for ((pixel, sum), width) in pixels.zip(&sums).zip(widths) {
+                let count = (width * line_count) as u64;
+                for (value, sum) in pixel.iter_mut().zip(sum) {
+                    // The colors have the opacity in them, and stay below it when rounded alike.
+                    *value = ((sum + count / 2) / count) as u8;
+                }
+            }
+        }
+        Some(small)
+    }
+
     pub(crate) fn render_raster(
         image: &usvg::ImageKind,
         transform: tiny_skia::Transform,
@@ -190,12 +237,28 @@ mod raster_images {
             ImageRendering::Pixelated => tiny_skia::FilterQuality::Nearest,
         };
 
+        // Changed for Sanderling: the filters only look at a few pixels around a place, so a picture
+        // that is drawn much smaller had jagged edges.
+        let (columns, rows) = if quality == tiny_skia::FilterQuality::Nearest {
+            (1, 1)
+        } else {
+            (
+                pixels_per_pixel(transform.sx, transform.ky, raster.width()),
+                pixels_per_pixel(transform.kx, transform.sy, raster.height()),
+            )
+        };
+        let raster = if columns > 1 || rows > 1 {
+            shrink(&raster, columns, rows)?
+        } else {
+            raster
+        };
+
         let pattern = tiny_skia::Pattern::new(
             raster.as_ref(),
             tiny_skia::SpreadMode::Pad,
             quality,
             1.0,
-            tiny_skia::Transform::default(),
+            tiny_skia::Transform::from_scale(columns as f32, rows as f32),
         );
         let mut paint = tiny_skia::Paint::default();
         paint.shader = pattern;

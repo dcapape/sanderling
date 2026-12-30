@@ -139,9 +139,12 @@ windows-sys = { version = "0.61", features = [
 aes-gcm = "0.11"
 libc = "0.2"
 # The versions that winit uses.
+block2 = "0.5"
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = [
     "NSApplication",
+    "NSControl",
+    "NSEvent",
     "NSMenu",
     "NSMenuItem",
     "NSResponder",
@@ -150,6 +153,7 @@ objc2-app-kit = { version = "0.2", features = [
     "NSView",
     "NSWindow",
     "NSWorkspace",
+    "block2",
 ] }
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSGeometry", "NSString", "NSURL"] }
 security-framework = "3"
@@ -176,7 +180,7 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 mzstd = { version = "0.2.19", default-features = false, features = ["compression", "std"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
-# For tests/media.rs.
+# For tests/media.rs and tests/drawing_pictures_apart.rs.
 log = "0.4"
 sanderling-media = { path = "media" }
 # For tests/known_code.rs.

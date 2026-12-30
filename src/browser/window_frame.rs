@@ -138,7 +138,7 @@ impl Browser {
         true
     }
 
-    fn is_close_to(&self, place: DevicePoint) -> bool {
+    pub(super) fn is_close_to(&self, place: DevicePoint) -> bool {
         (self.cursor - place).length() <= DRAG_START * self.window.scale_factor() as f32
     }
 

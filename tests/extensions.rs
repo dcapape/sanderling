@@ -51,6 +51,8 @@ struct Page {
     menu: RefCell<Option<ContextMenu>>,
     /// Shows in place of the first one, if there is one.
     second_tab: RefCell<Option<WebView>>,
+    /// Whether the first one is pinned.
+    is_pinned: Cell<bool>,
 }
 
 struct TestTabs(WebView, Rc<Page>);
@@ -75,6 +77,16 @@ impl Tabs for TestTabs {
 
     fn close(&self, _: WebViewId) -> Result<(), String> {
         Err("not in this test".into())
+    }
+
+    fn is_pinned(&self, _: WebViewId) -> bool {
+        self.1.is_pinned.get()
+    }
+
+    fn set_pinned(&self, _: WebViewId, is_pinned: bool) -> Result<(), String> {
+        self.1.is_pinned.set(is_pinned);
+        self.1.extensions.tab_pinned(&self.0, is_pinned);
+        Ok(())
     }
 
     fn open_popup(&self, _: &str) -> Result<(), String> {
@@ -377,6 +389,7 @@ fn extension_on_a_hostile_page() {
         console: RefCell::default(),
         menu: RefCell::default(),
         second_tab: RefCell::default(),
+        is_pinned: Cell::default(),
     });
     let webview = WebViewBuilder::new(&servo, rendering_context.clone())
         .user_content_manager(content.clone())

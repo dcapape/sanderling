@@ -23,7 +23,9 @@ use crate::api::{GlyphDimensionRequest, GlyphIndexRequest, GlyphIndex, GlyphDime
 use crate::api::{FontInstanceOptions, FontInstancePlatformOptions, FontVariation, RenderReasons};
 use crate::api::DEFAULT_TILE_SIZE;
 use crate::api::units::*;
+use crate::api::FontTemplate;
 use crate::api_resources::ApiResources;
+use crate::internal_types::FastHashMap;
 use glyph_rasterizer::SharedFontResources;
 use crate::scene_builder_thread::{SceneBuilderRequest, SceneBuilderResult};
 use crate::intern::InterningMemoryReport;
@@ -992,6 +994,24 @@ pub enum DebugCommand {
     AddDebugClient(DebuggerClient),
 }
 
+/// Sanderling: what another instance needs to draw some pipelines of this one.
+#[derive(Default)]
+pub struct ExportedPipelines {
+    /// The display lists that the pipelines had last.
+    pub display_lists: Vec<(PipelineId, Epoch, BuiltDisplayList)>,
+    /// Those of the images that were asked for that this instance has.
+    pub images: Vec<(ImageKey, ImageDescriptor, ImageData)>,
+}
+
+/// Sanderling: see [`RenderApi::export_pipelines`].
+pub struct ExportRequest {
+    pub(crate) document_id: DocumentId,
+    pub(crate) pipelines: Vec<PipelineId>,
+    pub(crate) images: Vec<ImageKey>,
+    pub(crate) exported: ExportedPipelines,
+    pub(crate) tx: Sender<ExportedPipelines>,
+}
+
 /// Message sent by the `RenderApi` to the render backend thread.
 pub enum ApiMsg {
     /// Adds a new document namespace.
@@ -1399,6 +1419,72 @@ impl RenderApi {
         let (tx, rx) = single_msg_channel();
         self.low_priority_scene_sender.send(SceneBuilderRequest::Flush(tx)).unwrap();
         rx.recv().unwrap(); // Block until done.
+    }
+
+    /// Sanderling: copies what another instance needs to draw these pipelines. Everything that was
+    /// sent before is part of it. Blocks until it is there. None if the instance has stopped.
+    pub fn export_pipelines(
+        &self,
+        document_id: DocumentId,
+        pipelines: Vec<PipelineId>,
+        images: Vec<ImageKey>,
+    ) -> Option<ExportedPipelines> {
+        let (tx, rx) = single_msg_channel();
+        let request = ExportRequest {
+            document_id,
+            pipelines,
+            images,
+            exported: ExportedPipelines::default(),
+            tx,
+        };
+        self.low_priority_scene_sender
+            .send(SceneBuilderRequest::Export(Box::new(request)))
+            .ok()?;
+        rx.recv().ok()
+    }
+
+    /// Sanderling: updates that add all fonts and font instances with keys of this namespace to
+    /// another instance.
+    pub fn export_fonts(&self, namespace: IdNamespace) -> Vec<ResourceUpdate> {
+        let fonts = self.resources.get_fonts();
+        let mut updates = Vec::new();
+        // Instances know their fonts by the shared keys, which are only good for this instance.
+        let mut keys = FastHashMap::default();
+        for key in fonts.font_keys.keys() {
+            if key.0 != namespace {
+                continue;
+            }
+            let shared_key = fonts.font_keys.map_key(&key);
+            let Some(template) = fonts.templates.get_font(&shared_key) else {
+                continue;
+            };
+            keys.insert(shared_key, key);
+            updates.push(ResourceUpdate::AddFont(match template {
+                FontTemplate::Raw(bytes, index) => AddFont::Raw(key, bytes, index),
+                FontTemplate::Native(handle) => AddFont::Native(key, handle),
+            }));
+        }
+        for key in fonts.instance_keys.keys() {
+            if key.0 != namespace {
+                continue;
+            }
+            let shared_key = fonts.instance_keys.map_key(&key);
+            let Some(instance) = fonts.instances.get_font_instance(shared_key) else {
+                continue;
+            };
+            let Some(font_key) = keys.get(&instance.font_key) else {
+                continue;
+            };
+            updates.push(ResourceUpdate::AddFontInstance(AddFontInstance {
+                key,
+                font_key: *font_key,
+                glyph_size: instance.size.into(),
+                options: Some(instance.options),
+                platform_options: instance.platform_options,
+                variations: instance.variations.clone(),
+            }));
+        }
+        updates
     }
 
     /// Save a capture of the current frame state for debugging.

@@ -43,7 +43,7 @@ use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
 
 use crate::image_cache::KeyCacheState::PipelineClosed;
-use crate::inline_svg::InlineSvgs;
+use crate::inline_svg::{InlineSvgPictures, InlineSvgs};
 
 const MAX_SVG_DEPTH: u32 = 500;
 
@@ -1024,30 +1024,37 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
         paint_api: &CrossProcessPaintApi,
         font_resolver: Arc<dyn FontResolver>,
     ) -> Arc<dyn ImageCache> {
-        let image_string_href_resolver = Box::new(move |_: &str, _: &usvg::Options| {
-            // Do not try to load `href` in <image> as local file path.
-            None
-        });
-        let font_resolver2 = font_resolver.clone();
-        let font_resolver3 = font_resolver.clone();
-        let usvg_font_resolver = usvg::FontResolver {
-            select_font: Box::new(move |font, database| font_resolver2.resolve(font, database)),
-            select_fallback: Box::new(move |char, ids, database| {
-                font_resolver3.resolve_fallback(char, ids, database)
-            }),
+        let fontdb = Arc::new(fontdb::Database::new());
+        let options = |resolve_string: usvg::ImageHrefStringResolverFn<'static>| {
+            let font_resolver2 = font_resolver.clone();
+            let font_resolver3 = font_resolver.clone();
+            Arc::new(usvg::Options {
+                image_href_resolver: usvg::ImageHrefResolver {
+                    resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                    resolve_string,
+                },
+                font_resolver: usvg::FontResolver {
+                    select_font: Box::new(move |font, database| {
+                        font_resolver2.resolve(font, database)
+                    }),
+                    select_fallback: Box::new(move |char, ids, database| {
+                        font_resolver3.resolve_fallback(char, ids, database)
+                    }),
+                },
+                fontdb: fontdb.clone(),
+                max_depth: MAX_SVG_DEPTH,
+                ..usvg::Options::default()
+            })
         };
-
-        let opt = usvg::Options {
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-                resolve_string: image_string_href_resolver,
-            },
-            font_resolver: usvg_font_resolver,
-            fontdb: Arc::new(fontdb::Database::new()),
-            max_depth: MAX_SVG_DEPTH,
-            ..usvg::Options::default()
-        };
-        let opt = Arc::new(opt);
+        // For SVG files. Do not try to load `href` in <image> as local file path.
+        let opt = options(Box::new(|_, _| None));
+        // Sanderling: inline drawings have options of their own, as they alone may show the pictures
+        // that the page has fetched for them.
+        let pictures = InlineSvgPictures::default();
+        let known_pictures = pictures.clone();
+        let inline_options = options(Box::new(move |href, options| {
+            known_pictures.resolve(href, options)
+        }));
 
         Arc::new(ImageCacheImpl {
             store: Arc::new_cyclic(|this| {
@@ -1069,7 +1076,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
-            inline_svgs: InlineSvgs::new(paint_api.clone(), webview_id, opt.clone()),
+            inline_svgs: InlineSvgs::new(paint_api.clone(), webview_id, inline_options, pictures),
             usvg_options: opt,
             usvg_font_resolver: font_resolver.clone(),
         })
@@ -1619,6 +1626,10 @@ impl ImageCache for ImageCacheImpl {
 
     fn inline_svg_options(&self) -> Arc<usvg::Options<'static>> {
         self.inline_svgs.options()
+    }
+
+    fn add_inline_svg_picture(&self, picture: &Arc<Vec<u8>>) -> Option<String> {
+        self.inline_svgs.add_picture(picture)
     }
 
     fn remove_inline_svg(&self, id: &Uuid) {

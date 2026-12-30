@@ -124,6 +124,12 @@ pub trait Tabs {
     fn open(&self, url: Url, active: bool) -> Result<WebView, String>;
     fn activate(&self, tab: WebViewId) -> Result<(), String>;
     fn close(&self, tab: WebViewId) -> Result<(), String>;
+    fn is_pinned(&self, _tab: WebViewId) -> bool {
+        false
+    }
+    fn set_pinned(&self, _tab: WebViewId, _is_pinned: bool) -> Result<(), String> {
+        Err("Tabs cannot be pinned here.".into())
+    }
     /// Opens the page of an extension's button.
     fn open_popup(&self, extension_id: &str) -> Result<(), String>;
 }
@@ -894,6 +900,15 @@ impl Extensions {
         );
     }
 
+    /// The user or an extension has pinned a tab, or made it an ordinary one again.
+    pub fn tab_pinned(&self, tab: &WebView, is_pinned: bool) {
+        self.tab_event(
+            tab,
+            "tabs.onUpdated",
+            |id, tab| json!([id, { "pinned": is_pinned }, tab]),
+        );
+    }
+
     /// `chrome.webNavigation`. Only for whole pages, not for the frames in them.
     fn navigation_events(&self, tab: &WebView, status: LoadStatus) {
         let names: &[&str] = match status {
@@ -939,6 +954,17 @@ impl Extensions {
             let details = json!([id, { "windowId": window, "isWindowClosing": false }]);
             self.fire("tabs.onRemoved", &details.to_string());
         }
+    }
+
+    /// A tab has gone to another window. Both places are a window and an index there.
+    pub fn tab_moved(&self, tab: WebViewId, from: (u64, usize), to: (u64, usize)) {
+        let Some(id) = self.tab_ids.borrow().get(&tab).copied() else {
+            return;
+        };
+        let details = json!([id, { "oldWindowId": from.0, "oldPosition": from.1 }]);
+        self.fire("tabs.onDetached", &details.to_string());
+        let details = json!([id, { "newWindowId": to.0, "newPosition": to.1 }]);
+        self.fire("tabs.onAttached", &details.to_string());
     }
 
     /// Forgets the scripts of a closed tab or popup.

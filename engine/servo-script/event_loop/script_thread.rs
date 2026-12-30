@@ -1814,7 +1814,7 @@ impl ScriptThread {
         // steps per doc in docs. Currently `<iframe>` resizing depends on a parent being able to
         // queue resize events on a child and have those run in the same call to this method, so
         // that needs to be sorted out to fix this.
-        let mut painters_generating_frames = FxHashSet::default();
+        let mut webviews_generating_frames = FxHashSet::default();
         for pipeline_id in documents_in_order.iter() {
             let Some(document) = self.documents.borrow().find_document(*pipeline_id) else {
                 continue;
@@ -1950,7 +1950,7 @@ impl ScriptThread {
             // > Step 22: For each doc of docs, update the rendering or user interface of
             // > doc and its node navigable to reflect the current state.
             if document.update_the_rendering(cx).0.needs_frame() {
-                painters_generating_frames.insert(document.webview_id().into());
+                webviews_generating_frames.insert(document.webview_id());
             }
             document.load_lazy_images_in_view(cx);
 
@@ -1958,10 +1958,10 @@ impl ScriptThread {
             document.overlay_handler().process_top_layer_removals(cx);
         }
 
-        let should_generate_frame = !painters_generating_frames.is_empty();
+        let should_generate_frame = !webviews_generating_frames.is_empty();
         if should_generate_frame {
             self.paint_api
-                .generate_frame(painters_generating_frames.into_iter().collect());
+                .generate_frame(webviews_generating_frames.into_iter().collect());
         }
 
         // Perform a microtask checkpoint as the specifications says that *update the rendering*
@@ -2117,7 +2117,7 @@ impl ScriptThread {
             let window = document.window();
             window
                 .paint_api()
-                .generate_frame(vec![window.webview_id().into()]);
+                .generate_frame(vec![window.webview_id()]);
         }
         document.load_lazy_images_in_view(cx);
     }

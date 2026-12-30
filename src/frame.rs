@@ -596,10 +596,18 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
     use objc2::ffi::class_addMethod;
-    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-    use objc2::sel;
-    use objc2_app_kit::{NSToolbar, NSView, NSWindowToolbarStyle};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObjectProtocol, Sel};
+    use objc2::{ClassType, sel};
+    use objc2_app_kit::{
+        NSControl, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSToolbar, NSView,
+        NSWindowToolbarStyle,
+    };
     use objc2_foundation::MainThreadMarker;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
@@ -645,6 +653,89 @@ mod mac {
             let toolbar = NSToolbar::new(main_thread);
             window.setToolbar(Some(&toolbar));
             window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+        }
+        hear_mouse();
+    }
+
+    /// The toolbar hands on that the left button of the mouse is pressed, but keeps to itself where
+    /// the mouse goes then, and that the button is up again. Of what usually opens a menu, it keeps
+    /// the press. So tells our view about these.
+    fn hear_mouse() {
+        thread_local! {
+            /// What lets the system call us. It is for all windows.
+            static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+        }
+        if MONITOR.with_borrow(Option::is_some) {
+            return;
+        }
+        // The view of the window whose toolbar the left and the right button were pressed on, and
+        // whether the toolbar hears nothing of it.
+        let pressed = RefCell::new([None::<(Retained<NSView>, bool)>, None]);
+        let hear = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: the system gives an event that lives longer than this call.
+            let heard = unsafe { event.as_ref() };
+            // SAFETY: only reads.
+            let (kind, keys) = unsafe { (heard.r#type(), heard.modifierFlags()) };
+            let is_right =
+                matches!(kind, NSEventType::RightMouseDown | NSEventType::RightMouseUp);
+            let button = usize::from(is_right);
+            let now = match kind {
+                NSEventType::LeftMouseDown | NSEventType::RightMouseDown => {
+                    let has_control =
+                        keys.contains(NSEventModifierFlags::NSEventModifierFlagControl);
+                    let view = pressed_beside(heard);
+                    let now = view.map(|view| (view, is_right || has_control));
+                    pressed.borrow_mut()[button] = now.clone();
+                    // The toolbar hands on the others.
+                    now.filter(|(_, is_kept)| *is_kept)
+                }
+                NSEventType::LeftMouseDragged => pressed.borrow()[button].clone(),
+                _ => pressed.borrow_mut()[button].take(),
+            };
+            // A window closes while the mouse takes its only tab to another one.
+            let Some((view, is_kept)) = now.filter(|(view, _)| view.window().is_some()) else {
+                return event.as_ptr();
+            };
+            // SAFETY: the system calls this on the main thread, where the views are.
+            unsafe {
+                match kind {
+                    NSEventType::LeftMouseDown => view.mouseDown(heard),
+                    NSEventType::LeftMouseDragged => view.mouseDragged(heard),
+                    NSEventType::LeftMouseUp => view.mouseUp(heard),
+                    NSEventType::RightMouseDown => view.rightMouseDown(heard),
+                    _ => view.rightMouseUp(heard),
+                }
+            }
+            if is_kept { std::ptr::null_mut() } else { event.as_ptr() }
+        });
+        let kinds = NSEventMask::LeftMouseDown
+            | NSEventMask::LeftMouseDragged
+            | NSEventMask::LeftMouseUp
+            | NSEventMask::RightMouseDown
+            | NSEventMask::RightMouseUp;
+        // SAFETY: the block takes and returns what the system expects.
+        let monitor =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(kinds, &hear) };
+        MONITOR.set(monitor);
+    }
+
+    /// The view of a window whose title bar the mouse is pressed on, but not on a button there.
+    fn pressed_beside(event: &NSEvent) -> Option<Retained<NSView>> {
+        // SAFETY: only reads.
+        let window = unsafe { event.window(MainThreadMarker::new()?) }?;
+        // Other windows, such as those that open files, have no toolbar of ours.
+        let view = window.contentView().filter(|_| {
+            // SAFETY: only reads, on the main thread.
+            let toolbar = unsafe { window.toolbar() };
+            toolbar.is_some()
+        })?;
+        // SAFETY: these only read, on the main thread.
+        unsafe {
+            let frame = view.superview()?;
+            let place = frame.convertPoint_fromView(event.locationInWindow(), None);
+            let hit = frame.hitTest(place)?;
+            let is_elsewhere = hit.isDescendantOf(&view) || hit.isKindOfClass(NSControl::class());
+            (!is_elsewhere).then_some(view)
         }
     }
 }

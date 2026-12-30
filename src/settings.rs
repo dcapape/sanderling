@@ -139,24 +139,30 @@ impl Settings {
         limit.filter(|limit| !limit.is_zero())
     }
 
-    /// Keeps how large the window is, when the browser closes. The rest stays as it is in the file,
-    /// which the user can have changed by hand since the browser has read it.
+    /// Keeps how large the window is, when the browser closes. Everything else stays as it is in the
+    /// file: the user can have changed it by hand, and a newer version can have put something there
+    /// that this one does not know. A file that cannot be read is left alone.
     pub fn save_window(
         folder: &Path,
         size: Option<(f64, f64)>,
         is_maximized: bool,
     ) -> std::io::Result<()> {
-        // Without a file, the next start is still the first one, see `Browser::open`.
-        let Some(before) = Self::load(folder) else {
-            return Ok(());
+        let path = folder.join(FILE);
+        let before = match whole_file::read(&path) {
+            // Without a file, the next start is still the first one, see `Browser::open`.
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            result => result?,
         };
-        let mut settings = before.clone();
-        settings.window_size = size.or(before.window_size);
-        settings.is_maximized = is_maximized;
-        if settings == before {
+        let before: Map<String, Value> = serde_json::from_slice(&before)?;
+        let mut all = before.clone();
+        if let Some(size) = size {
+            all.insert("window_size".into(), serde_json::to_value(size)?);
+        }
+        all.insert("is_maximized".into(), is_maximized.into());
+        if all == before {
             return Ok(());
         }
-        settings.save(folder)
+        whole_file::write(&path, &serde_json::to_vec_pretty(&all)?)
     }
 
     pub fn save(&self, folder: &Path) -> std::io::Result<()> {
@@ -201,6 +207,20 @@ mod tests {
         Settings::save_window(&folder, None, true).unwrap();
         expected.is_maximized = true;
         assert_eq!(Settings::load(&folder), Some(expected));
+
+        // From a newer version.
+        std::fs::write(folder.join(FILE), r#"{"zoom": 1.5, "unknown": 7}"#).unwrap();
+        Settings::save_window(&folder, Some((900.0, 700.0)), false).unwrap();
+        let text = std::fs::read(folder.join(FILE)).unwrap();
+        let all: Map<String, Value> = serde_json::from_slice(&text).unwrap();
+        assert_eq!(all["unknown"], 7);
+        assert_eq!(all["window_size"], serde_json::json!([900.0, 700.0]));
+
+        // With a mistake in it, which the user can still correct.
+        let damaged = br#"{"zoom": 1.5,}"#;
+        std::fs::write(folder.join(FILE), damaged).unwrap();
+        assert!(Settings::save_window(&folder, Some((900.0, 700.0)), false).is_err());
+        assert_eq!(std::fs::read(folder.join(FILE)).unwrap(), damaged);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

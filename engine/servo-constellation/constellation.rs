@@ -4692,9 +4692,7 @@ where
             // Worker only rAF may not produce a display list so request a frame
             // for the next refresh-driver tick.
             self.paint_proxy
-                .send(PaintMessage::GenerateFrame(vec![PainterId::from(
-                    provider_webview_id,
-                )]));
+                .send(PaintMessage::GenerateFrame(vec![provider_webview_id]));
         }
     }
 

@@ -95,7 +95,8 @@ use style::selector_parser::Snapshot;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
-use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet, StylesheetInDocument};
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
+use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -5743,12 +5744,14 @@ impl Document {
         );
 
         if self.has_browsing_context() {
-            #[cfg_attr(crown, expect(crown::unrooted_must_root))] // `owner_node` is rooted.
-            let scope_root = ServoStylesheetInDocument {
-                sheet: sheet.clone(),
-                owner: StylesheetSource::Element(Dom::from_ref(owner_node)),
-            }
-            .implicit_scope_root();
+            // Sanderling: see `implicit_scope_root` of `ServoStylesheetInDocument`, which is only for
+            // layout. The parent is never a shadow root here.
+            let scope_root = owner_node
+                .upcast::<Node>()
+                .GetParentElement()
+                .map(|parent| {
+                    ImplicitScopeRoot::InLightTree(parent.upcast::<Node>().to_opaque_element())
+                });
             self.window.layout_mut().add_stylesheet(
                 sheet.clone(),
                 insertion_point.as_ref().map(|s| s.sheet.clone()),

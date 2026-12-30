@@ -2970,7 +2970,7 @@ impl Window {
         );
         if reflow_phases_run.needs_frame() {
             self.paint_api()
-                .generate_frame(vec![self.webview_id().into()]);
+                .generate_frame(vec![self.webview_id()]);
         }
 
         // Step 6. Wait until either the position has finished updating, or scrollPromise
@@ -3430,7 +3430,7 @@ impl Window {
         let document = self.Document();
         if !document.is_render_blocked() && document.update_the_rendering(cx).0.needs_frame() {
             self.paint_api()
-                .generate_frame(vec![self.webview_id().into()]);
+                .generate_frame(vec![self.webview_id()]);
         }
     }
 

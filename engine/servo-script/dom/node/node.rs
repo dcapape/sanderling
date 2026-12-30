@@ -43,6 +43,7 @@ use script_bindings::reflector::{
 };
 use script_bindings::trace::{RootedTraceableBox, TraceableSmallVec};
 use script_traits::{DocumentActivity, MouseButtons};
+use selectors::OpaqueElement;
 use servo_base::id::PipelineId;
 use smallvec::SmallVec;
 use style::Atom;
@@ -636,6 +637,12 @@ impl Node {
     /// while layout holds on to this.
     pub(crate) fn to_opaque(&self) -> OpaqueNode {
         OpaqueNode(self as *const Node as usize)
+    }
+
+    /// Sanderling: the same as `opaque()` of the element in layout. It is only compared.
+    #[expect(unsafe_code)]
+    pub(crate) fn to_opaque_element(&self) -> OpaqueElement {
+        OpaqueElement::new(unsafe { &*(self as *const Node as *const ()) })
     }
 
     pub(crate) fn as_custom_element(&self) -> Option<DomRoot<Element>> {
