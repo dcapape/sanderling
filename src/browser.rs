@@ -131,7 +131,7 @@ use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
-use crate::window::{Window, first_size};
+use crate::window::{Window, first_size, is_small};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -519,7 +519,9 @@ impl Browser {
         });
 
         // Wayland does not say which one is the main one, and keeps windows from being too large.
+        // A measurement is as large on every screen.
         let screen = (event_loop.primary_monitor())
+            .filter(|_| !options.is_hidden())
             .map(|screen| screen.size().to_logical(screen.scale_factor()));
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
@@ -538,7 +540,13 @@ impl Browser {
                 attributes = attributes.with_position(position);
             }
         }
-        let is_maximized = (start.from.as_ref()).map_or(settings.is_maximized, |from| from.is_maximized);
+        let is_maximized = match &start.from {
+            Some(from) => from.is_maximized,
+            None => {
+                let is_first_size = settings.window_size.is_none();
+                settings.is_maximized || (is_first_size && screen.is_some_and(is_small))
+            }
+        };
         // The system's frame should not show for a moment, so Windows shows the window only once it
         // has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
