@@ -519,7 +519,6 @@ impl Browser {
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
             .with_inner_size(first_size(settings.window_size, screen))
-            .with_maximized(settings.is_maximized)
             // Measuring opens many windows in a row, which must not disturb anyone.
             .with_visible(!options.is_hidden() && !options.left_monitor)
             .with_active(!options.is_hidden() && !options.left_monitor);
@@ -533,14 +532,16 @@ impl Browser {
             if let Some(position) = from.position {
                 attributes = attributes.with_position(position);
             }
-            attributes = attributes.with_maximized(from.is_maximized);
         }
+        let is_maximized = (start.from.as_ref()).map_or(settings.is_maximized, |from| from.is_maximized);
         // The system's frame should not show for a moment, so Windows shows the window only once it
         // has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
         let is_shown_later = has_own_frame && cfg!(windows);
         if is_shown_later {
             attributes = attributes.with_visible(false);
+        } else {
+            attributes = attributes.with_maximized(is_maximized);
         }
         attributes = frame::prepare(attributes, has_own_frame);
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -575,6 +576,12 @@ impl Browser {
         frame.set_theme(&window, frame_theme(first_theme));
         let window = Rc::new(Window::new(window, frame, text_size.get()));
         window.set_interface_size(settings.interface_size());
+        if is_shown_later && is_maximized {
+            // Only now, because the frame takes the title bar away from the size that the window
+            // goes back to, and cannot do that once it is maximized.
+            window.set_maximized(true);
+            window.frame.refresh(&window);
+        }
         if is_shown_later || (options.left_monitor && !options.is_hidden()) {
             // Windows opens it on the main monitor and then moves it, so show it only now.
             window.set_visible(true);
