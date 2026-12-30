@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use app_units::Au;
 use embedder_traits::{
-    ClipboardAction, EditingAction, EditingDirection, EditingMotion, EmbedderMsg, InputEventResult,
-    ModifySelection, MouseButton,
+    ClipboardAction, ClipboardFiles, EditingAction, EditingDirection, EditingMotion,
+    EmbedderControlResponse, EmbedderMsg, FilePickerRequest, InputEventResult, ModifySelection,
+    MouseButton, SelectedFile,
 };
 use js::context::{JSContext, NoGC};
 use keyboard_types::{
@@ -16,6 +17,8 @@ use keyboard_types::{
     Modifiers, NamedKey, ShortcutMatcher,
 };
 use layout_api::{QueryMsg, SegmentGranularity};
+use net_traits::CoreResourceMsg;
+use net_traits::filemanager_thread::FileManagerThreadMsg;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
@@ -26,7 +29,7 @@ use script_bindings::dom::UnrootedDom;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
-use servo_base::generic_channel::GenericCallback;
+use servo_base::generic_channel::{GenericCallback, GenericSend};
 
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
@@ -301,6 +304,7 @@ impl Document {
                     .recv()
                     .map(Result::unwrap_or_default)
                     .unwrap_or_default();
+                let files = self.files_in_clipboard();
 
                 // Step 7.1.1
                 drag_data_store.set_mode(Mode::ReadOnly);
@@ -309,11 +313,31 @@ impl Document {
                     // Step 7.1.2.1 For each clipboard-part on the OS clipboard:
 
                     // Step 7.1.2.1.1 If clipboard-part contains plain text, then
-                    let data = DOMString::from(text_contents);
-                    let type_ = DOMString::from_static("text/plain");
-                    let _ = drag_data_store.add(Kind::Text { data, type_ });
+                    // Sanderling: Pages take an empty text for a text. With files, some file
+                    // managers also give their paths as a text, which are not for the page.
+                    if !text_contents.is_empty() && files != ClipboardFiles::Files {
+                        let data = DOMString::from(text_contents);
+                        let type_ = DOMString::from_static("text/plain");
+                        let _ = drag_data_store.add(Kind::Text { data, type_ });
+                    }
 
-                    // Step 7.1.2.1.2 TODO If clipboard-part represents file references, then for each file reference
+                    // Step 7.1.2.1.2 If clipboard-part represents file references, then for each file reference
+                    // Sanderling: This and pictures, which other browsers give as a file too.
+                    match files {
+                        ClipboardFiles::None => {},
+                        ClipboardFiles::Picture(bytes) => {
+                            let _ = drag_data_store.add(Kind::File {
+                                bytes,
+                                name: DOMString::from_static("image.png"),
+                                type_: "image/png".into(),
+                            });
+                        },
+                        ClipboardFiles::Files => {
+                            let files = self.pasted_files();
+                            self.event_handler()
+                                .add_files(cx, &mut drag_data_store, files);
+                        },
+                    }
                     // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
 
                     // Step 7.1.3 Update clipboard-event-data’s files to match clipboard-event-data’s items
@@ -344,6 +368,49 @@ impl Document {
         event.dispatch(cx, target, false);
 
         DomRoot::from(clipboard_event)
+    }
+
+    /// Sanderling: The browser answers only if the user has just pasted into this page.
+    fn files_in_clipboard(&self) -> ClipboardFiles {
+        let (callback, receiver) =
+            GenericCallback::new_blocking().expect("Could not create callback");
+        self.send_to_embedder(EmbedderMsg::GetClipboardFiles(self.webview_id(), callback));
+        receiver.recv().unwrap_or_default()
+    }
+
+    /// Sanderling: The files after [`ClipboardFiles::Files`]. Their content stays where it is until
+    /// the page reads it.
+    fn pasted_files(&self) -> Vec<SelectedFile> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let callback = profile_traits::generic_callback::GenericCallback::new(move |response| {
+            let _ = sender.send(response);
+        })
+        .expect("Could not create callback");
+        let request = FilePickerRequest {
+            origin: self.window().origin().immutable().clone(),
+            current_paths: Vec::new(),
+            filter_patterns: Vec::new(),
+            allow_select_multiple: true,
+            accept_current_paths_for_testing: false,
+            select_directory: false,
+            is_drop: false,
+            is_paste: true,
+        };
+        let message = FileManagerThreadMsg::SelectFiles(
+            self.embedder_controls().next_control_id(),
+            request,
+            callback,
+        );
+        let sent = self
+            .window()
+            .as_global_scope()
+            .resource_threads()
+            .sender()
+            .send(CoreResourceMsg::ToFileManager(message));
+        match sent.ok().and_then(|()| receiver.recv().ok()) {
+            Some(Ok(EmbedderControlResponse::FilePicker(Some(files)))) => files,
+            _ => Vec::new(),
+        }
     }
 
     /// <https://www.w3.org/TR/clipboard-apis/#write-content-to-the-clipboard>

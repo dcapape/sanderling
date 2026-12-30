@@ -447,6 +447,127 @@ tests.seeThrough = async () => {
     }
 };
 
+/// Out of sight, a silent film goes on, but its pictures are left out.
+tests.outOfSight = async name => {
+    let video;
+    const pictures = async time => {
+        const before = [video.getVideoPlaybackQuality().totalVideoFrames, video.currentTime];
+        await sleep(time);
+        const after = [video.getVideoPlaybackQuality().totalVideoFrames, video.currentTime];
+        check(`time goes on: ${before} ${after}`, !video.paused && after[1] !== before[1]);
+        return after[0] - before[0];
+    };
+    const film = async settings => {
+        video = element('video', { muted: true, loop: true, src: name, ...settings });
+        video.style.margin = '3000px 0';
+        scrollTo(0, 0);
+        if (!settings.autoplay) video.play();
+        await next(video, 'playing');
+        await sleep(300);
+    };
+    for (const settings of [{ autoplay: true }, {}]) {
+        await film(settings);
+        let count = await pictures(800);
+        check(`${count} pictures that nobody sees`, count === 0);
+        scrollTo(0, 2900);
+        await sleep(300);
+        count = await pictures(800);
+        check(`${count} pictures in view`, count > 5);
+        scrollTo(0, 0);
+        await sleep(300);
+        count = await pictures(800);
+        check(`${count} pictures after it was seen`, count === 0);
+    }
+    // It goes on at the right picture: at once for a script, and after coming back into view.
+    const picture = shown => {
+        const canvas = document.createElement('canvas');
+        [canvas.width, canvas.height] = [320, 180];
+        const context = canvas.getContext('2d');
+        context.drawImage(shown, 0, 0, 320, 180);
+        return context.getImageData(0, 0, 320, 180).data;
+    };
+    const difference = (a, b) => a.reduce((sum, value, i) => sum + Math.abs(value - b[i]), 0) / a.length;
+    const compare = async (what, data, time) => {
+        const other = document.createElement('video');
+        Object.assign(other, { muted: true, src: name });
+        await next(other, 'loadeddata');
+        const at = async time => {
+            const done = next(other, 'seeked');
+            other.currentTime = time;
+            await done;
+            return picture(other);
+        };
+        // The picture may be up to two older or newer than the time.
+        const near = [];
+        for (const shift of [-0.08, -0.04, 0, 0.04, 0.08]) near.push(difference(data, await at(time + shift)));
+        const far = difference(data, await at((time + 2.5) % 5.5));
+        check(`${what}: ${near} against ${far} at ${time}`, Math.min(...near) < far / 3);
+    };
+    await film({});
+    await sleep(700);
+    await compare('a script', picture(video), video.currentTime);
+    const read = await pictures(800);
+    check(`${read} pictures for a script`, read > 5);
+
+    for (const seeks of [false, true]) {
+        await film({});
+        await sleep(500);
+        if (seeks) {
+            const done = next(video, 'seeked');
+            video.currentTime = 3;
+            await done;
+        }
+        scrollTo(0, 2900);
+        await sleep(400);
+        video.pause();
+        await compare(seeks ? 'after a seek' : 'in view again', picture(video), video.currentTime);
+    }
+
+    // Also while the page is too busy to draw itself.
+    video = element('video', { muted: true, loop: true, src: name });
+    video.style.margin = '3000px 0';
+    scrollTo(0, 0);
+    await next(video, 'canplaythrough');
+    video.getBoundingClientRect();
+    video.play();
+    for (const end = performance.now() + 1000; performance.now() < end;);
+    const { totalVideoFrames } = video.getVideoPlaybackQuality();
+    check(`${totalVideoFrames} pictures on a busy page`, totalVideoFrames < 4);
+
+    // In a box that scrolls, and in a frame.
+    await film({});
+    const box = document.createElement('div');
+    box.style = 'height: 300px; overflow: auto';
+    document.body.append(box);
+    box.append(video);
+    video.play();
+    await sleep(300);
+    let count = await pictures(500);
+    check(`${count} pictures in a box, out of view`, count === 0);
+    box.scrollTo(0, 2900);
+    await sleep(300);
+    count = await pictures(500);
+    check(`${count} pictures in a box`, count > 3);
+
+    document.body.replaceChildren();
+    const frame = document.createElement('iframe');
+    frame.style = 'margin: 3000px 0; width: 340px; height: 200px';
+    document.body.append(frame);
+    video = frame.contentDocument.createElement('video');
+    Object.assign(video, { muted: true, loop: true, src: name });
+    frame.contentDocument.body.append(video);
+    video.play();
+    await next(video, 'playing');
+    await sleep(300);
+    count = await pictures(500);
+    check(`${count} pictures in a frame, out of view`, count === 0);
+    scrollTo(0, 2900);
+    await sleep(300);
+    count = await pictures(500);
+    check(`${count} pictures in a frame`, count > 3);
+    scrollTo(0, 0);
+};
+
 async function run(name, ...values) {
     try {
         await tests[name](...values);

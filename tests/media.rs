@@ -329,6 +329,11 @@ fn video_and_sound_play() {
         "absolute.mp4",
         "both.webm",
     ] {
+        if name == "both.webm" {
+            // Before all films with VP9: once a decoder for that ends, GitHub's virtual Macs answer
+            // no other one for some seconds, and this film gets a new decoder time and again.
+            browser.run("'outOfSight', 'index-first.mp4'");
+        }
         browser.run(&format!("'file', '{name}'"));
         // Windows Server has no decoder for VP9, see the page.
         if name != "both.webm"

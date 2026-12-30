@@ -90,7 +90,7 @@ use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use bitflags::bitflags;
 use construct::InlineFormattingContextBuilder;
-use ellipsis::Shortening;
+use ellipsis::{LineClamp, Shortening};
 use fonts::{FontMetrics, FontRef, ShapedTextSlice};
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
@@ -1083,9 +1083,9 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Sanderling: the number of lines so far that take up space.
     line_count: usize,
 
-    /// Sanderling: where the last line ends that `line-clamp` lets show. The others are laid out
-    /// as well, as pages find out from `scrollHeight` whether there is more to show.
-    clamped_block_size: Option<Au>,
+    /// Sanderling: whether the current line is the last one that `line-clamp` lets show. The others
+    /// are laid out as well, as pages find out from `scrollHeight` whether there is more to show.
+    ends_at_current_line: bool,
 
     /// Sanderling: lines are broken as if there were only this much space. They are still
     /// aligned in all the space there is.
@@ -1343,8 +1343,8 @@ impl InlineFormattingContextLayout<'_> {
             block_end_position
         };
 
-        if shortened.is_some_and(|line| line.is_clamped) {
-            self.clamped_block_size = Some(block_end_position);
+        if std::mem::take(&mut self.ends_at_current_line) {
+            self.placement_state.clamped_block_size = Some(block_end_position);
         }
 
         // Set up the new line now that we no longer need the old one.
@@ -2417,7 +2417,16 @@ impl InlineFormattingContext {
             Some(parent_style) => Shortening::in_anonymous_block(parent_style),
             None => Shortening::new(style),
         };
-        let balanced_space = if sequential_layout_state.is_none() && self.can_balance(style) {
+        let line_clamp = sequential_layout_state
+            .as_ref()
+            .and_then(|state| state.line_clamp.as_ref());
+        let shortening = match line_clamp {
+            Some(line_clamp) => shortening.with_line_clamp(line_clamp),
+            None => shortening,
+        };
+        let can_have_floats = sequential_layout_state.is_some() &&
+            line_clamp.is_none_or(LineClamp::contains_floats);
+        let balanced_space = if !can_have_floats && self.can_balance(style) {
             let count_lines = |space| {
                 let (_, lines) = self.layout_lines(
                     layout_context,
@@ -2511,7 +2520,7 @@ impl InlineFormattingContext {
             ignore_block_margins_for_stretch,
             shortening,
             line_count: 0,
-            clamped_block_size: None,
+            ends_at_current_line: false,
             balanced_space,
         };
 
@@ -2557,11 +2566,11 @@ impl InlineFormattingContext {
 
         layout.finish_last_line();
         let (content_block_size, collapsible_margins_in_children, baselines) =
-            layout.placement_state.finish();
+            layout.placement_state.finish(layout.sequential_layout_state);
 
         let result = IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren::Logical(layout.fragments),
-            content_block_size: layout.clamped_block_size.unwrap_or(content_block_size),
+            content_block_size,
             collapsible_margins_in_children,
             baselines,
             depends_on_block_constraints: layout.depends_on_block_constraints,

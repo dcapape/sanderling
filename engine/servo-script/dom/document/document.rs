@@ -720,6 +720,8 @@ pub(crate) struct Document {
     intersection_observers: DomRefCell<Vec<Dom<IntersectionObserver>>>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
     lazy_load_intersection_observer: MutNullableDom<IntersectionObserver>,
+    /// Added for Sanderling: watches which videos can be seen.
+    video_intersection_observer: MutNullableDom<IntersectionObserver>,
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
     /// Resolved LCP candidate elements, keyed by their [LCPCandidateID].
@@ -4202,6 +4204,22 @@ impl Document {
         }
     }
 
+    /// Added for Sanderling: the video hears when it comes near the visible part of the page
+    /// and when it leaves it.
+    pub(crate) fn watch_video(&self, cx: &mut JSContext, video: &Element) {
+        let observer = self
+            .video_intersection_observer
+            .or_init(|| IntersectionObserver::new_for_videos(cx, &self.window));
+        observer.Observe(cx.no_gc(), video);
+    }
+
+    /// Added for Sanderling: the end of [`Self::watch_video`].
+    pub(crate) fn stop_watching_video(&self, no_gc: &NoGC, video: &Element) {
+        if let Some(observer) = self.video_intersection_observer.get() {
+            observer.Unobserve(no_gc, video);
+        }
+    }
+
     /// <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>
     pub(crate) fn update_intersection_observer_steps(
         &self,
@@ -4949,6 +4967,7 @@ impl Document {
             intersection_observer_task_queued: Cell::new(false),
             intersection_observers: Default::default(),
             lazy_load_intersection_observer: Default::default(),
+            video_intersection_observer: Default::default(),
             highlighted_dom_node: Default::default(),
             lcp_candidates: DomRefCell::new(Default::default()),
             paint_timing_info: Cell::new(PaintTimingInfo::now()),

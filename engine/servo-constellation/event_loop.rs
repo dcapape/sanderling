@@ -297,6 +297,13 @@ impl EventLoop {
         }
     }
 
+    /// Sanderling: the user has pasted into a page here.
+    pub(crate) fn note_paste(&self, webview: WebViewId) {
+        if let Some(rights) = &self.rights {
+            rights.note_paste(webview);
+        }
+    }
+
     /// Sanderling: whether a page may run here that gets its origin from what loads it.
     pub(crate) fn may_run(&self, origin: &LoadOrigin) -> bool {
         match (&self.rights, origin) {

@@ -103,7 +103,7 @@ use style::global_style_data::StyleThreadPool;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
-use crate::clipboard_delegate::StringRequest;
+use crate::clipboard_delegate::{ClipboardFilesRequest, StringRequest};
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
@@ -474,6 +474,12 @@ impl ServoInner {
                     let _ = response_sender.send(files.filter(|files| !files.is_empty()));
                     return;
                 }
+                if file_picker_request.is_paste {
+                    let webview = self.get_webview_handle(control_id.webview_id);
+                    let files = webview.map(|webview| webview.take_pasted_files());
+                    let _ = response_sender.send(files);
+                    return;
+                }
                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
                     webview.delegate().show_embedder_control(
                         webview,
@@ -642,6 +648,15 @@ impl ServoInner {
                     webview
                         .clipboard_delegate()
                         .get_text(webview, StringRequest::from(result_sender));
+                }
+            },
+            EmbedderMsg::GetClipboardFiles(webview_id, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    // Drop any paths left from an earlier paste before this one is answered, so the
+                    // file picker can only ever hand over the files of the paste just looked at.
+                    webview.set_pasted_files(Vec::new());
+                    let request = ClipboardFilesRequest::new(webview.clone(), result_sender);
+                    webview.clipboard_delegate().get_files(webview, request);
                 }
             },
             EmbedderMsg::SetClipboardText(webview_id, string) => {
@@ -1477,8 +1492,10 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
 
+    // Sanderling: Paint has to hear of a font before it hears of a page that uses it. Otherwise the
+    // first letters in that font never appear.
     let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
-        paint_proxy.cross_process_paint_api.clone(),
+        paint_proxy.in_process_paint_api(),
         mem_profiler_chan.clone(),
     ));
 

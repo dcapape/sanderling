@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>lines running</title>
+<!-- `line-clamp` with blocks inside. The expected heights are Chrome's. The page shows "lines ready"
+     there too. -->
+<style>
+    body { margin: 0; font: 16px/20px monospace }
+    .clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+        width: 100px }
+    p { margin: 0 }
+</style>
+<body><script>
+const T = "aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll";
+const height = element => Math.round(element.getBoundingClientRect().height);
+// How high an element within a line is, which depends on the system's font.
+document.body.insertAdjacentHTML("beforeend", "<span>x</span>");
+const INLINE = height(document.body.lastChild);
+document.body.lastChild.remove();
+// Each case: the style of the element with `line-clamp`, what is in it, its height, and the heights of
+// the elements in it.
+const cases = [
+    ["overflow:visible", T, 40, []],
+    ["", '<p>x y z</p>zz<p>k</p>', 40, [20, 20]],
+    ["", '<div style="float:left;width:20px;height:90px"></div>'+T, 40, [90]],
+    ["", T, 40, []],
+    ["", `<a style="display:block">${T}</a>`, 40, [40]],
+    ["", `<div><div>${T}</div></div>`, 40, [40, 40]],
+    ["", `<p>x</p><p>${T}</p>`, 40, [20, 20]],
+    ["", '<p>x</p><p>y</p><p>z</p><p>w</p>', 40, [20, 20, 20, 20]],
+    ["", '<p>x</p><p>y</p>', 40, [20, 20]],
+    ["", '<p style="margin:10px 0">x</p><p style="margin:10px 0">y</p><p style="margin:10px 0">z</p>', 60, [20, 20, 20]],
+    ["", `<div style="padding:10px;border:1px solid">${T}</div>`, 62, [62]],
+    ["", `<div style="padding:10px"><p>x</p><p>y</p></div><p>z</p>`, 60, [60, 20, 20, 20]],
+    ["", `<div style="padding:10px"><p>x</p><p>y</p><p>z</p></div>`, 60, [60, 20, 20, 20]],
+    ["", '<a style="display:block">aaa</a>', 20, [20]],
+    ["", `<div style="overflow:hidden">${T}</div>`, 120, [120]],
+    ["", `<div style="display:inline-block">${T}</div>`, 120, [120]],
+    ["", `<div style="display:flex"><div>${T}</div></div>`, 120, [120, 120]],
+    ["", `xx<div>${T}</div>`, 40, [20]],
+    ["", `<div>xx</div>${T}`, 40, [20]],
+    ["", `<div style="height:100px">${T}</div>`, 100, [100]],
+    ["", `<div style="height:30px"></div><p>${T}</p>`, 70, [30, 40]],
+    ["", `<p>${T}</p><div style="height:30px"></div>`, 40, [40, 30]],
+    ["", `<p>x</p><p>y</p><div style="height:30px"></div>`, 40, [20, 20, 30]],
+    ["height:90px", `<p>${T}</p>`, 90, [40]],
+    ["min-height:90px", `<p>${T}</p>`, 90, [40]],
+    ["", `<p style="margin-bottom:15px">${T}</p>`, 40, [40]],
+    ["", `<p style="margin-bottom:15px">${T}</p><p>z</p>`, 40, [40, 20]],
+    ["padding:7px", `<p>${T}</p>`, 54, [40]],
+    ["text-overflow:ellipsis", `<a style="display:block">${T}</a>`, 40, [40]],
+    ["", `<div class=clamped style="-webkit-line-clamp:1;margin:0">${T}</div><p>${T}</p>`, 60, [20, 40]],
+    ["", `<div style="float:left;width:20px;height:90px"></div><p>${T}</p>`, 40, [90, 40]],
+    ["", '<ul style="margin:0;padding:0"><li>x</li><li>y</li><li>z</li></ul>', 40, [40, 20, 20, 20]],
+    ["overflow:visible", `<p>${T}</p>`, 40, [40]],
+    ["display:block", `<p>${T}</p>`, 120, [120]],
+    ["", `<a style="display:block">a<br><br>b<br>c</a>`, 40, [40, INLINE, INLINE, INLINE]],
+    ["-webkit-line-clamp:3", `<p>x</p><p>y</p><div><p>${T}</p></div><p>q</p>`, 60, [20, 20, 20, 20, 20]],
+    ["float:left;width:auto;max-width:100px", `<p>${T}</p>`, 40, [40]],
+    ["-webkit-line-clamp:1", `<div><span>${T}</span></div>`, 20, [20, 100 + INLINE]],
+];
+const errors = [];
+const heights = box => `${height(box)} [${[...box.querySelectorAll("*")].map(height)}]`;
+const check = (name, found, expected) => {
+    if (found !== expected) errors.push(`${name}: ${found} instead of ${expected}`);
+};
+for (const [style, content, ...expected] of cases) {
+    const box = document.createElement("div");
+    box.className = "clamped";
+    box.style.cssText = style;
+    box.innerHTML = content;
+    document.body.append(box);
+    check(`${style} | ${content}`, heights(box), `${expected[0]} [${expected[1]}]`);
+    box.remove();
+}
+
+// What follows, and changes of the styles and the text.
+document.body.insertAdjacentHTML("beforeend", `<div id="box"><p id="text">${T}</p></div><div id="after">x</div>`);
+const state = () => [box.offsetHeight, text.offsetHeight, after.offsetTop].join();
+box.style.width = "100px";
+check("not clamped", state(), "120,120,120");
+box.className = "clamped";
+check("clamped", state(), "40,40,40");
+box.style.webkitLineClamp = 3;
+check("three lines", state(), "60,60,60");
+text.textContent = "aaa";
+check("short text", state(), "20,20,20");
+text.textContent = T;
+check("long text", state(), "60,60,60");
+box.className = "";
+check("not clamped any more", state(), "120,120,120");
+
+// The titles of Shorts on YouTube.
+document.body.insertAdjacentHTML("beforeend", `<h3 class="clamped" id="title" style="width: 65px; margin: 0;
+    word-break: break-word"><a href="#" style="display: block"><span>${T} indiscriminately</span></a></h3>`);
+check("youtube.com", heights(title).split(" ")[0], "40");
+document.title = errors.length ? errors.join("; ") : "lines ready";
+</script>

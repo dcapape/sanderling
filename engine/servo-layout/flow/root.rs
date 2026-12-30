@@ -106,6 +106,12 @@ impl BoxTree {
             return root_element_style;
         }
 
+        // Sanderling: a container takes nothing from the <body>, see `is_contained`. The <body> has
+        // no style yet then if this is before the first layout, see `container_queries`.
+        if is_contained(&root_element_style) {
+            return root_element_style;
+        }
+
         // Unlike what the spec implies, we stop iterating when we find the first <body>,
         // even if it's not suitable because it lacks a box. This matches other browsers.
         // See https://github.com/w3c/csswg-drafts/issues/12644
@@ -123,7 +129,10 @@ impl BoxTree {
         // See https://github.com/w3c/csswg-drafts/issues/12643
         let body_style = body.style(context);
         let body_display = body_style.get_display();
-        if *body_display == StyleDisplay::Contents || *body_display == StyleDisplay::None {
+        if *body_display == StyleDisplay::Contents ||
+            *body_display == StyleDisplay::None ||
+            is_contained(&body_style)
+        {
             return root_element.style(context);
         }
         body_style.clone()
@@ -191,17 +200,21 @@ impl BoxTree {
             let body_layout_data = body.inner_layout_data()?;
             let mut body_box = body_layout_data.self_box.borrow_mut();
             body_box.as_mut()?.with_base_mut(|base| {
+                if is_contained(&base.style) {
+                    return None;
+                }
                 base.base_fragment_info
                     .flags
                     .insert(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT);
-                AxesOverflow::from(&*base.style)
-            })
+                Some(AxesOverflow::from(&*base.style))
+            })?
         };
 
         root_box.borrow_mut().with_base_mut(|base| {
             let root_overflow = AxesOverflow::from(&*base.style);
             if root_overflow.x == Overflow::Visible &&
                 root_overflow.y == Overflow::Visible &&
+                !is_contained(&base.style) &&
                 let Some(body_overflow) = propagate_from_body()
             {
                 return body_overflow;
@@ -212,6 +225,14 @@ impl BoxTree {
             root_overflow
         })
     }
+}
+
+/// Sanderling: whether the root element or the `<body>` has containment, as all containers for
+/// container queries do. The page then gets no writing mode and no `overflow` from the `<body>`.
+///
+/// <https://drafts.csswg.org/css-contain-2/#contain-property>
+fn is_contained(style: &ComputedValues) -> bool {
+    !style.used_container_type().is_empty()
 }
 
 fn construct_for_root_element(

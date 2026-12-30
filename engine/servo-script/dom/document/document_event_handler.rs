@@ -783,6 +783,7 @@ impl DocumentEventHandler {
                 accept_current_paths_for_testing: false,
                 select_directory: false,
                 is_drop: true,
+                is_paste: false,
             };
             self.window
                 .Document()
@@ -843,6 +844,28 @@ impl DocumentEventHandler {
         };
         let mut store = DragDataStore::new();
         store.set_mode(Mode::ReadOnly);
+        self.add_files(cx, &mut store, selected);
+        let transfer = DataTransfer::new_for_files(cx, &self.window, store);
+        let event = DragEvent::new_for_platform(
+            cx,
+            &self.window,
+            Atom::from("drop"),
+            true,
+            place,
+            None,
+            &transfer,
+        );
+        event.upcast::<Event>().fire(cx, target.upcast());
+        transfer.close();
+    }
+
+    /// Sanderling: puts files that were dropped or pasted where the page finds them.
+    pub(crate) fn add_files(
+        &self,
+        cx: &mut JSContext,
+        store: &mut DragDataStore,
+        selected: Vec<SelectedFile>,
+    ) {
         let mut folders: Vec<(String, Vec<Trusted<File>>)> = Vec::new();
         for selected in selected {
             let folder = (selected.relative_path.as_deref())
@@ -863,18 +886,6 @@ impl DocumentEventHandler {
         for (name, files) in folders {
             let _ = store.add(Kind::Folder { name, files });
         }
-        let transfer = DataTransfer::new_for_files(cx, &self.window, store);
-        let event = DragEvent::new_for_platform(
-            cx,
-            &self.window,
-            Atom::from("drop"),
-            true,
-            place,
-            None,
-            &transfer,
-        );
-        event.upcast::<Event>().fire(cx, target.upcast());
-        transfer.close();
     }
 
     fn handle_mouse_enter_leave_event(

@@ -141,6 +141,7 @@ impl HTMLVideoElement {
     /// if that is available, or else (e.g. when the video is seeking or buffering)
     /// its previous appearance, if any.
     pub(crate) fn get_current_frame_data(&self) -> Option<Snapshot> {
+        self.htmlmediaelement.read_by_script();
         let frame = self.htmlmediaelement.get_current_frame();
         if frame.is_some() {
             *self.last_frame.borrow_mut() = frame;

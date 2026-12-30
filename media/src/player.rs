@@ -40,6 +40,8 @@ const TICK: Duration = Duration::from_millis(50);
 const KEPT_BEFORE_PLAYING: Duration = Duration::from_secs(1);
 const KEPT_AT_END: Duration = Duration::from_secs(2);
 const KEPT_IN_PAUSE: Duration = Duration::from_secs(15);
+/// How long a script waits that reads the picture of a video nobody saw. This happens once a video.
+const LONGEST_WAIT_FOR_PICTURE: Duration = Duration::from_millis(500);
 
 pub type Renderer = Arc<Mutex<dyn VideoFrameRenderer>>;
 
@@ -73,6 +75,10 @@ struct Control {
     audible: bool,
     /// Whether there are pictures to go on with, or none are needed.
     visible: bool,
+    /// Whether nobody can see the pictures: they are left out while it plays.
+    out_of_sight: bool,
+    /// Whether pictures were left out, and none was shown since.
+    outdated: bool,
 }
 
 impl Control {
@@ -361,6 +367,10 @@ struct VideoThread {
     idle: Option<Instant>,
     /// Whether the decoder is gone until it plays again.
     parked: bool,
+    /// Whether pictures are left out because nobody sees them.
+    resting: bool,
+    /// Whether there ever was a picture. The page needs one, also out of sight.
+    began: bool,
     at_end: bool,
     failures: u32,
     /// The group that was decoded again after a failure, and how often.
@@ -385,6 +395,8 @@ impl VideoThread {
             played: false,
             idle: None,
             parked: false,
+            resting: false,
+            began: false,
             at_end: false,
             failures: 0,
             again: (None, 0),
@@ -409,9 +421,10 @@ impl VideoThread {
         let mut precise = None;
         loop {
             let version = self.shared.source.version();
-            let (closed, generation, clock, playing) = {
+            let (closed, generation, clock, playing, unseen) = {
                 let control = self.shared.control();
-                (control.closed, control.generation, control.clock, control.playing)
+                let unseen = control.out_of_sight && control.playing;
+                (control.closed, control.generation, control.clock, control.playing, unseen)
             };
             if closed {
                 return;
@@ -426,6 +439,26 @@ impl VideoThread {
                 self.given_up = 0;
                 self.stuck = false;
                 self.go_to(clock.position);
+            }
+            if unseen && self.began {
+                if !std::mem::replace(&mut self.resting, true) {
+                    self.decoder = None;
+                    self.pictures = VecDeque::new();
+                    self.at_end = false;
+                    self.parked = false;
+                    self.shared.control().outdated = true;
+                }
+                // Playback waits neither for pictures nor, after a seek, for the first one.
+                self.shared.set_visible(true);
+                self.shared.primed(Kind::Video, self.generation);
+                self.shared.source.wait(version, Duration::from_secs(60));
+                continue;
+            }
+            if std::mem::take(&mut self.resting) {
+                // Shows where playback is now, also if it stands still.
+                self.shown = false;
+                self.idle = None;
+                self.go_to(clock.now());
             }
             if self.parked {
                 if !playing || self.at_end {
@@ -469,6 +502,8 @@ impl VideoThread {
                     continue;
                 }
                 self.shown = true;
+                self.began = true;
+                self.shared.control().outdated = false;
                 self.shared.primed(Kind::Video, self.generation);
                 continue;
             }
@@ -989,6 +1024,8 @@ impl MediaPlayer {
                 video: None,
                 audible: false,
                 visible: true,
+                out_of_sight: false,
+                outdated: false,
             }),
             events: Mutex::new(events),
             renderer,
@@ -1181,6 +1218,19 @@ impl Player for MediaPlayer {
 
     fn position(&self) -> Option<f64> {
         Some(seconds(self.shared.control().clock.now()))
+    }
+
+    fn set_out_of_sight(&self, out_of_sight: bool) {
+        if self.shared.control().out_of_sight != out_of_sight {
+            self.shared.change(|control| control.out_of_sight = out_of_sight);
+        }
+    }
+
+    fn wait_for_picture(&self) {
+        let start = Instant::now();
+        while self.shared.control().outdated && start.elapsed() < LONGEST_WAIT_FOR_PICTURE {
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn frame_counts(&self) -> (u32, u32) {
@@ -1399,6 +1449,45 @@ mod tests {
             let (frames, _) = film.player.frame_counts();
             assert!((least..=150).contains(&frames), "{frames} pictures with {damaged:?}");
         }
+    }
+
+    /// Out of sight, time goes on without pictures. Afterwards there are some at once.
+    #[test]
+    fn leaves_pictures_out() {
+        let _alone = decode::tests::alone();
+        let film = film(|_| {});
+        film.source.set_duration(6.08);
+        film.source.set_ended(true);
+        film.player.set_out_of_sight(true);
+        film.player.play().unwrap();
+        film.until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
+        while film.events.recv_timeout(Duration::from_millis(1_500)).is_ok()
+            && film.player.position().unwrap() < 1.5
+        {}
+        let (frames, _) = film.player.frame_counts();
+        assert!(film.player.position().unwrap() >= 1.0, "time stands still");
+        assert!(frames < 10, "{frames} pictures that nobody saw");
+
+        let is_picture = |event: &PlayerEvent| matches!(event, PlayerEvent::VideoFrameUpdated);
+        film.player.set_out_of_sight(false);
+        film.until("a picture", is_picture);
+        thread::sleep(Duration::from_secs(1));
+        let (seen, _) = film.player.frame_counts();
+        assert!((frames + 10..frames + 60).contains(&seen), "{seen} pictures after {frames}");
+
+        // A page that stops it, to draw it somewhere, gets the picture of that moment.
+        film.player.set_out_of_sight(true);
+        thread::sleep(Duration::from_millis(300));
+        while film.events.try_recv().is_ok() {}
+        film.player.pause().unwrap();
+        film.until("the picture of the pause", is_picture);
+
+        // One that is played to its end says so.
+        film.player.set_playback_rate(4.0).unwrap();
+        film.player.play().unwrap();
+        film.until("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        film.player.seek(1.0).unwrap();
+        film.until("the seek", |event| matches!(event, PlayerEvent::SeekDone(_)));
     }
 
     /// One of the last pictures takes so long that time gets to the end before.

@@ -33,6 +33,7 @@ use crate::containing_block::{
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
+use crate::flow::inline::ellipsis::{LineClamp, Shortening};
 use crate::flow::inline::text_run::get_font_for_first_font_for_style;
 use crate::flow::inline::{InlineContainerStateFlags, line_height};
 use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
@@ -83,6 +84,14 @@ pub(crate) enum BlockContainer {
 }
 
 impl BlockContainer {
+    /// Sanderling: whether there are blocks inside this one, for `line-clamp`.
+    fn contains_blocks(&self) -> bool {
+        match self {
+            BlockContainer::BlockLevelBoxes(..) => true,
+            BlockContainer::InlineFormattingContext(context) => context.contains_blocks(),
+        }
+    }
+
     fn contains_floats(&self) -> bool {
         match self {
             BlockContainer::BlockLevelBoxes(boxes) => boxes
@@ -495,12 +504,22 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
-        let mut sequential_layout_state =
-            if self.contains_floats || !layout_context.allow_parallel_layout {
-                Some(SequentialLayoutState::new(containing_block.inline_size()))
-            } else {
-                None
-            };
+        // Sanderling: the lines of all blocks count for `line-clamp`, one block after the other.
+        // Without blocks and floats, the inline formatting context does that alone.
+        let is_sequential = self.contains_floats || !layout_context.allow_parallel_layout;
+        let max_lines = Shortening::new(containing_block.style)
+            .max_lines()
+            .filter(|_| is_sequential || self.contents.contains_blocks());
+        let new_sequential_layout_state = |more_follows| {
+            (is_sequential || max_lines.is_some()).then(|| {
+                let mut state = SequentialLayoutState::new(containing_block.inline_size());
+                state.line_clamp = max_lines.map(|max_lines| {
+                    LineClamp::new(max_lines, more_follows, self.contains_floats)
+                });
+                state
+            })
+        };
+        let mut sequential_layout_state = new_sequential_layout_state(false);
 
         // Since this is an independent formatting context, we don't ignore block margins when
         // resolving a stretch block size of the children.
@@ -511,15 +530,28 @@ impl BlockFormattingContext {
         // adjust the static positions of the abspos within this BFC.
         let previous_positioning_context_len = positioning_context.len();
 
-        let mut flow_layout = self.contents.layout(
-            layout_context,
-            positioning_context,
-            containing_block,
-            sequential_layout_state.as_mut(),
-            CollapsibleWithParentStartMargin(false),
-            ignore_block_margins_for_stretch,
-            None, /* anonymous_block_parent */
-        );
+        let mut layout_contents = |state: Option<&mut SequentialLayoutState>| {
+            positioning_context.truncate(&previous_positioning_context_len);
+            self.contents.layout(
+                layout_context,
+                positioning_context,
+                containing_block,
+                state,
+                CollapsibleWithParentStartMargin(false),
+                ignore_block_margins_for_stretch,
+                None, /* anonymous_block_parent */
+            )
+        };
+        let mut flow_layout = layout_contents(sequential_layout_state.as_mut());
+        // Sanderling: the last line that shows needs an ellipsis after all.
+        if sequential_layout_state
+            .as_ref()
+            .and_then(|state| state.line_clamp.as_ref())
+            .is_some_and(LineClamp::lacks_ellipsis)
+        {
+            sequential_layout_state = new_sequential_layout_state(true);
+            flow_layout = layout_contents(sequential_layout_state.as_mut());
+        }
         debug_assert!(
             !flow_layout
                 .collapsible_margins_in_children
@@ -529,7 +561,11 @@ impl BlockFormattingContext {
         // The content height of a BFC root should include any float participating in that BFC
         // (https://drafts.csswg.org/css2/#root-height), we implement this by imagining there is
         // an element with `clear: both` after the actual contents.
+        // Sanderling: not if `line-clamp` cuts the contents.
         let clearance = sequential_layout_state.and_then(|sequential_layout_state| {
+            if sequential_layout_state.is_clamped() {
+                return None;
+            }
             sequential_layout_state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
         });
 
@@ -1056,7 +1092,8 @@ fn layout_block_level_children(
         })
     });
 
-    let (content_block_size, collapsible_margins_in_children, baselines) = placement_state.finish();
+    let (content_block_size, collapsible_margins_in_children, baselines) =
+        placement_state.finish(sequential_layout_state);
     IndependentFormattingContextLayoutResult {
         fragments,
         content_block_size,
@@ -1160,6 +1197,10 @@ fn layout_block_level_child(
     has_inline_parent: bool,
 ) -> FragmentAndLogicalRect {
     let positioning_context_length_before_layout = positioning_context.len();
+    let is_clamped = |state: &Option<&mut SequentialLayoutState>| {
+        state.as_ref().is_some_and(|state| state.is_clamped())
+    };
+    let was_clamped = is_clamped(&sequential_layout_state);
     let mut fragment = child_box.layout(
         layout_context,
         positioning_context,
@@ -1172,7 +1213,18 @@ fn layout_block_level_child(
         has_inline_parent,
     );
 
-    placement_state.place_fragment_and_update_baseline(&mut fragment, sequential_layout_state);
+    let ends_in_child = !was_clamped && is_clamped(&sequential_layout_state);
+    let position_before = placement_state.current_block_direction_position;
+    placement_state
+        .place_fragment_and_update_baseline(&mut fragment, sequential_layout_state.as_deref_mut());
+    if ends_in_child {
+        placement_state.clamped_block_size = Some(placement_state.current_block_direction_position);
+    } else if was_clamped &&
+        placement_state.current_block_direction_position > position_before &&
+        let Some(line_clamp) = sequential_layout_state.and_then(|state| state.line_clamp.as_mut())
+    {
+        line_clamp.more_follows();
+    }
     positioning_context.adjust_static_position_of_hoisted_fragments(
         &fragment.logical_rect,
         placement_state.containing_block.style.writing_mode,
@@ -2264,6 +2316,10 @@ struct PlacementState<'container> {
     /// position of the placement.
     marker_block_size: Option<Au>,
 
+    /// Sanderling: where the last line that `line-clamp` lets show ends, or the block with that
+    /// line. The container of these fragments ends there as well.
+    clamped_block_size: Option<Au>,
+
     /// The [`ContainingBlock`] of the container into which this [`PlacementState`] is laying out
     /// fragments. This is used to convert between physical and logical geometry.
     containing_block: &'container ContainingBlock<'container>,
@@ -2286,6 +2342,7 @@ impl<'container> PlacementState<'container> {
             inflow_baselines: Baselines::default(),
             is_inline_block_context,
             marker_block_size: None,
+            clamped_block_size: None,
             containing_block,
         }
     }
@@ -2456,7 +2513,19 @@ impl<'container> PlacementState<'container> {
         }
     }
 
-    fn finish(mut self) -> (Au, CollapsedBlockMargins, Baselines) {
+    fn finish(
+        mut self,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
+    ) -> (Au, CollapsedBlockMargins, Baselines) {
+        if let Some(clamped_block_size) = self.clamped_block_size {
+            if let Some(sequential_layout_state) = sequential_layout_state {
+                sequential_layout_state.end_at_clamped_line(
+                    self.current_block_direction_position - clamped_block_size,
+                );
+            }
+            self.current_block_direction_position = clamped_block_size;
+            self.current_margin = CollapsedMargin::zero();
+        }
         if !self.last_in_flow_margin_collapses_with_parent_end_margin {
             self.current_block_direction_position += self.current_margin.solve();
             self.current_margin = CollapsedMargin::zero();

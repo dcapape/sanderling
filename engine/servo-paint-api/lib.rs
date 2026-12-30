@@ -70,6 +70,20 @@ impl PaintProxy {
         self.route_msg(Ok(msg))
     }
 
+    /// Added for Sanderling: like [`Self::cross_process_paint_api`], but only for this process, and a
+    /// message is with the receiver as soon as it is sent. Over the router, a message of a page that
+    /// was sent later can come first.
+    pub fn in_process_paint_api(&self) -> CrossProcessPaintApi {
+        let sender = self.sender.clone();
+        let event_loop_waker = self.event_loop_waker.clone();
+        CrossProcessPaintApi::new(GenericCallback::new_in_process(move |message| {
+            if let Err(error) = sender.send(message) {
+                warn!("Failed to send response ({error:?}).");
+            }
+            event_loop_waker.wake();
+        }))
+    }
+
     /// Helper method to route a deserialized IPC message to the receiver.
     ///
     /// This method is a temporary solution, and will be removed when migrating

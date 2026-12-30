@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html dir="ltr">
+<meta charset="utf-8">
+<title>container running</title>
+<!-- The root element and the <body> are containers, as on notion.com. The page shows "container ready"
+     in Chrome too. -->
+<style>
+    body, html { container-type: inline-size }
+    html { width: 600px }
+    body { margin: 0 }
+    p { margin: 0; width: 50cqi }
+    @container (min-width: 500px) { p { color: red } }
+    #flex { display: flex; container: outer / inline-size }
+    #box { position: absolute; container-type: size; width: 200px; height: 100px }
+    #box div { inline-size: calc(100cqi - 20px) }
+    svg { container-type: inline-size; width: 100px; height: 50px }
+</style>
+<body dir="rtl"><p id="text">Text</p>
+<div id="flex"><div id="box"><div id="inside"></div></div></div>
+<svg id="drawing" viewBox="0 0 100 50"><g><foreignObject width="100" height="50"><div id="label">x</div>
+    </foreignObject></g></svg>
+<script>
+const errors = [];
+const check = (name, found, expected) => {
+    if (found !== expected) errors.push(`${name}: ${found} instead of ${expected}`);
+};
+const root = document.documentElement;
+const color = () => getComputedStyle(text).color;
+check("width", text.offsetWidth, 300);
+check("color", color(), "rgb(255, 0, 0)");
+check("inside", inside.offsetWidth, 180);
+check("label", label.offsetWidth, 100);
+// The page takes neither the direction nor `overflow` of the <body>.
+check("place", root.getBoundingClientRect().left, 0);
+document.body.style.cssText = "overflow: hidden; height: 300px";
+flex.style.height = "3000px";
+document.body.scrollTop = 50;
+check("scrolled", `${document.body.scrollTop} ${scrollY}`, "50 0");
+document.body.style.cssText = flex.style.cssText = "";
+root.style.width = "400px";
+check("narrow width", text.offsetWidth, 200);
+check("narrow color", color(), "rgb(0, 0, 0)");
+root.style.display = "none";
+check("hidden", text.offsetWidth, 0);
+root.style.display = "";
+check("shown again", text.offsetWidth, 200);
+root.style.containerType = document.body.style.containerType = "normal";
+check("no container", color(), "rgb(0, 0, 0)");
+root.style.containerType = document.body.style.containerType = "";
+root.style.width = "";
+check("container again", `${text.offsetWidth} ${color()}`, "300 rgb(255, 0, 0)");
+document.body.replaceWith(document.body.cloneNode(true));
+check("new body", document.getElementById("text").offsetWidth, 300);
+document.title = errors.length ? errors.join("; ") : "container ready";
+</script>

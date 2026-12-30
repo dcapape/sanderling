@@ -151,6 +151,8 @@ pub(crate) struct WebViewInner {
 
     /// Sanderling: what the user has dropped on the page, until it asks for the files.
     dropped_files: Vec<PathBuf>,
+    /// Sanderling: the files that the user has pasted into the page, until it asks for them.
+    pasted_files: Vec<PathBuf>,
 }
 
 impl Drop for WebViewInner {
@@ -207,6 +209,7 @@ impl WebView {
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
             dropped_files: Vec::new(),
+            pasted_files: Vec::new(),
         })));
 
         let viewport_details = webview.viewport_details();
@@ -609,6 +612,14 @@ impl WebView {
 
     pub fn take_dropped_files(&self) -> Vec<PathBuf> {
         std::mem::take(&mut self.inner_mut().dropped_files)
+    }
+
+    pub(crate) fn set_pasted_files(&self, files: Vec<PathBuf>) {
+        self.inner_mut().pasted_files = files;
+    }
+
+    pub(crate) fn take_pasted_files(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.inner_mut().pasted_files)
     }
 
     /// Whether or not this [`WebView`] can go backward in its navigation history.

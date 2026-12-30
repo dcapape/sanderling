@@ -64,6 +64,7 @@ fn test_filemanager() {
             accept_current_paths_for_testing: true,
             select_directory: false,
             is_drop: false,
+            is_paste: false,
         };
         filemanager.handle(FileManagerThreadMsg::SelectFiles(
             control_id,

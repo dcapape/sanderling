@@ -8,9 +8,10 @@ use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
-    FileDragAction, InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails,
+    ClipboardAction, FileDragAction, InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails,
 };
 use euclid::Size2D;
+use keyboard_types::{Key, KeyState, Modifiers};
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -309,6 +310,9 @@ impl ConstellationWebView {
         {
             pipeline.event_loop.note_drop(self.webview_id);
         }
+        if is_paste(&event.event.event) {
+            pipeline.event_loop.note_paste(self.webview_id);
+        }
 
         let _ = pipeline
             .event_loop
@@ -598,4 +602,22 @@ pub(crate) struct OngoingHistoryTraversalRequest {
     /// `<iframe>`s / browsing contexts. The traversal is only done when all of
     /// the pipelines are ready or have failed to load.
     pub pipelines_awaiting_activation: FxHashSet<PipelineId>,
+}
+
+/// Sanderling: whether the user pastes with this. The script thread has the same shortcuts
+/// (`editing_action_from_keyboard_event`).
+fn is_paste(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Keyboard(event) => {
+            let command = match cfg!(target_os = "macos") {
+                true => Modifiers::META,
+                false => Modifiers::CONTROL,
+            };
+            event.event.state == KeyState::Down &&
+                event.event.modifiers.contains(command) &&
+                matches!(&event.event.key, Key::Character(key) if key.eq_ignore_ascii_case("v"))
+        },
+        InputEvent::EditingAction(ClipboardAction::Paste) => true,
+        _ => false,
+    }
 }

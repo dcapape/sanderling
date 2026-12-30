@@ -234,6 +234,12 @@ pub(crate) struct HTMLMediaElement {
     playback_rate: Cell<f64>,
     /// <https://html.spec.whatwg.org/multipage/#attr-media-autoplay>
     autoplaying: Cell<bool>,
+    /// Added for Sanderling: whether the document watches where this video is.
+    is_watched: Cell<bool>,
+    /// Added for Sanderling: whether the video is far from the visible part of the page.
+    is_out_of_view: Cell<bool>,
+    /// Added for Sanderling: whether a script has read the video's picture, to draw it elsewhere.
+    is_read_by_script: Cell<bool>,
     /// Added for Sanderling: what the source is relative to, while it waits for somebody to look
     /// at the page.
     #[no_trace]
@@ -465,6 +471,9 @@ impl HTMLMediaElement {
             current_source_child: Default::default(),
             // FIXME(nox): Why is this initialised to true?
             autoplaying: Cell::new(true),
+            is_watched: Cell::new(false),
+            is_out_of_view: Cell::new(false),
+            is_read_by_script: Cell::new(false),
             waiting_base_url: Default::default(),
             delaying_the_load_event_flag: Default::default(),
             pending_play_promises: Default::default(),
@@ -555,6 +564,70 @@ impl HTMLMediaElement {
         }
 
         self.update_keep_alive();
+    }
+
+    /// Added for Sanderling: has the document tell this video when it can be seen. News sites have
+    /// many silent films far down their pages, and to decode them all takes the whole processor of
+    /// a weak machine.
+    fn watch_view(&self, cx: &mut JSContext) {
+        if self.is_watched.get() ||
+            !self.upcast::<Node>().is_connected() ||
+            self.downcast::<HTMLVideoElement>().is_none()
+        {
+            return;
+        }
+        self.is_watched.set(true);
+        self.owner_document().watch_video(cx, self.upcast());
+        // The observer answers with the next picture of the page. On a busy page that takes seconds,
+        // and longer still if all its videos are decoded until then.
+        if self.is_far_down() {
+            self.came_into_or_left_view(false);
+        }
+    }
+
+    /// Added for Sanderling: whether the last layout had this video well outside the window. Only
+    /// a first guess: doesn't know of boxes that scroll, for which it says no.
+    fn is_far_down(&self) -> bool {
+        let Some(area) = self.upcast::<Node>().border_box_without_reflow() else {
+            return false;
+        };
+        let window = self.owner_window().viewport_details().size;
+        let (top, bottom) = (area.min_y().to_f32_px(), area.max_y().to_f32_px());
+        !area.is_empty() && (top > window.height + 300. || bottom < -300.)
+    }
+
+    fn stop_watching_view(&self, document: &Document, no_gc: &NoGC) {
+        if self.is_watched.replace(false) {
+            document.stop_watching_video(no_gc, self.upcast());
+        }
+        self.came_into_or_left_view(true);
+    }
+
+    /// Added for Sanderling: called when that changes, for a video that the document watches.
+    pub(crate) fn came_into_or_left_view(&self, in_view: bool) {
+        self.is_out_of_view.set(!in_view);
+        self.update_out_of_sight();
+    }
+
+    /// Added for Sanderling: a script wants the picture. It gets all of them from now on.
+    pub(crate) fn read_by_script(&self) {
+        if !self.is_read_by_script.replace(true) {
+            self.update_out_of_sight();
+            if let Some(ref player) = *self.player.borrow() {
+                player.lock().unwrap().wait_for_picture();
+            }
+        }
+    }
+
+    /// Added for Sanderling: lets the player leave out pictures that nobody sees. Playback goes on,
+    /// so the page doesn't notice. With sound it is likely to be looked at again any moment.
+    fn update_out_of_sight(&self) {
+        let is_silent = self.is_muted() || self.volume.get() == 0.;
+        if let Some(ref player) = *self.player.borrow() {
+            player.lock().unwrap().set_out_of_sight(
+                is_silent && self.is_out_of_view.get() && !self.is_read_by_script.get(),
+            );
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource>
@@ -992,6 +1065,7 @@ impl HTMLMediaElement {
         // Step 5. Set the media element's can autoplay flag to false.
         self.autoplaying.set(false);
 
+        self.watch_view(cx);
         self.update_media_state();
     }
 
@@ -1261,6 +1335,7 @@ impl HTMLMediaElement {
 
                     // Step 4. Notify about playing for the element.
                     self.notify_about_playing();
+                    self.watch_view(cx);
                 }
 
                 // > Alternatively, if the element is a video element,
@@ -2516,6 +2591,7 @@ impl HTMLMediaElement {
         };
 
         *self.player.borrow_mut() = Some(player);
+        self.update_out_of_sight();
 
         let task_source = self
             .owner_global()
@@ -3572,6 +3648,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         {
             warn!("Could not set mute state: {error:?}");
         }
+        self.update_out_of_sight();
 
         // Step 3. If element is not allowed to play,
         // then run the internal pause steps for element.
@@ -3939,6 +4016,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         {
             warn!("Could not set the volume: {error:?}");
         }
+        self.update_out_of_sight();
 
         // The user agent must queue a media element task given the media element to fire an event
         // named volumechange at the media element.
@@ -4016,6 +4094,12 @@ impl VirtualMethods for HTMLMediaElement {
         old_doc.unregister_active_media_element(self);
         self.update_keep_alive();
 
+        // Sanderling: from now on the new document watches where the video is.
+        if self.is_watched.get() {
+            self.stop_watching_view(old_doc, cx.no_gc());
+            self.watch_view(cx);
+        }
+
         // Note that media control id should be adopting between documents so "privileged"
         // document.servoGetMediaControls(id) API is keeping access to the whitelist of media
         // controls identifiers.
@@ -4091,6 +4175,7 @@ impl MicrotaskRunnable for MediaElementMicrotask {
                 }
                 // Step 3. ⌛ Run the internal pause steps for the media element.
                 elem.internal_pause_steps();
+                elem.stop_watching_view(&elem.owner_document(), cx.no_gc());
             },
             MediaElementMicrotask::PositionWasRead { elem } => elem.position_was_read.set(false),
             &MediaElementMicrotask::Seeked {

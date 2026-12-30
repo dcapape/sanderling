@@ -24,6 +24,7 @@ use style_traits::{CSSPixel, ParsingMode, ToCss};
 
 use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::callback::ExceptionHandling;
+use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::DOMRectReadOnlyMethods;
 use crate::dom::bindings::codegen::Bindings::IntersectionObserverBinding::{
     IntersectionObserverCallback, IntersectionObserverInit, IntersectionObserverMethods,
 };
@@ -41,6 +42,7 @@ use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
@@ -97,6 +99,9 @@ pub(crate) enum IntersectionObserverCallbackKind {
     /// The observer used for lazy-loading iframes. It runs Rust code instead of a script callback.
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
     LazyLoad,
+    /// Added for Sanderling: tells videos when they come near the visible part of the page and when
+    /// they leave it. See [`HTMLMediaElement::came_into_or_left_view`].
+    Videos,
 }
 
 /// The Intersection Observer interface
@@ -242,6 +247,16 @@ impl IntersectionObserver {
             &init,
         )
         .expect("Parsing shouldn't fail as the lazy load scroll margin is a valid constant")
+    }
+
+    /// Added for Sanderling: see [`IntersectionObserverCallbackKind::Videos`].
+    pub(crate) fn new_for_videos(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
+        let mut init = IntersectionObserverInit::empty();
+        // So that there are pictures again before the video is seen.
+        init.rootMargin = Some(DOMString::from("300px"));
+        init.scrollMargin = Some(DOMString::from("300px"));
+        let kind = IntersectionObserverCallbackKind::Videos;
+        Self::new(cx, window, None, kind, &init).expect("The margin is valid")
     }
 
     /// Step 5-13 of <https://w3c.github.io/IntersectionObserver/#initialize-new-intersection-observer>
@@ -482,6 +497,16 @@ impl IntersectionObserver {
                         .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), &target);
                     // Steps 4-5. Set the resumption steps to null and invoke them.
                     iframe.resume_lazy_load(cx);
+                }
+            },
+            IntersectionObserverCallbackKind::Videos => {
+                for entry in &queued_entries {
+                    if let Some(media) = entry.Target().downcast::<HTMLMediaElement>() {
+                        // A video without a box, which a script may draw elsewhere, isn't out of view.
+                        let area = entry.BoundingClientRect();
+                        let has_box = area.Width() > 0. && area.Height() > 0.;
+                        media.came_into_or_left_view(entry.IsIntersecting() || !has_box);
+                    }
                 }
             },
         }

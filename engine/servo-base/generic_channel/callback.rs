@@ -149,6 +149,14 @@ where
         Ok(generic_callback)
     }
 
+    /// Added for Sanderling: a callback that runs before [`Self::send`] returns, also with several
+    /// processes. It can't be sent to another one.
+    pub fn new_in_process<F: FnMut(Result<T, SendError>) + Send + 'static>(callback: F) -> Self {
+        GenericCallback(GenericCallbackVariants::InProcess(Arc::new(Mutex::new(
+            callback,
+        ))))
+    }
+
     /// Produces a GenericCallback and a channel. You can block on this channel for the result.
     pub fn new_blocking() -> Result<(Self, GenericReceiver<T>), SendError> {
         if use_ipc() {
@@ -363,6 +371,20 @@ mod single_process_callback_test {
             });
         });
         assert_eq!(number.load(Ordering::SeqCst), 42);
+    }
+
+    /// Added for Sanderling: with [`GenericCallback::new`], the router may still have the message.
+    #[test]
+    fn generic_callback_in_process() {
+        let number = Arc::new(AtomicUsize::new(0));
+        let number_clone = number.clone();
+        let callback = GenericCallback::new_in_process(move |msg: Result<usize, SendError>| {
+            number_clone.store(msg.unwrap(), Ordering::SeqCst)
+        });
+        for sent in 1..100 {
+            callback.clone().send(sent).unwrap();
+            assert_eq!(number.load(Ordering::SeqCst), sent);
+        }
     }
 
     #[test]

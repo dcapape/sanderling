@@ -141,6 +141,19 @@ struct Known {
     /// The tabs where the user has let go of files over a page of the process, which has not asked
     /// for them yet.
     drops: HashSet<WebViewId>,
+    /// The tabs where the user has pasted into a page of the process.
+    pastes: HashMap<WebViewId, Paste>,
+}
+
+/// What a process may still ask for after the user has pasted into one of its pages.
+struct Paste {
+    at: Instant,
+    /// Whether the process may still look at the picture or files of this paste (the look includes
+    /// the picture).
+    can_look: bool,
+    /// Whether it may still take the files. It opens only once the process has looked, so a process
+    /// cannot skip the look and reach files left from an earlier paste.
+    can_have_files: bool,
 }
 
 /// What a process has to do with the machine code of the site ([`crate::code_store`]).
@@ -256,6 +269,40 @@ impl Rights {
 
     pub(crate) fn note_drop(&self, webview: WebViewId) {
         self.known.write().drops.insert(webview);
+    }
+
+    pub(crate) fn note_paste(&self, webview: WebViewId) {
+        let paste = Paste {
+            at: Instant::now(),
+            can_look: true,
+            // Opened only by the look below, so files left from an earlier paste cannot be taken
+            // without looking at this one first.
+            can_have_files: false,
+        };
+        self.known.write().pastes.insert(webview, paste);
+    }
+
+    /// Whether the user has just pasted into a page of this process, and it has not asked for this
+    /// yet. `part` is what it asks for.
+    fn take_paste(&self, webview: WebViewId, part: impl FnOnce(&mut Paste) -> &mut bool) -> bool {
+        let mut known = self.known.write();
+        known.pastes.retain(|_, paste| paste.at.elapsed() < PASTE_TIME);
+        (known.pastes.get_mut(&webview)).is_some_and(|paste| std::mem::take(part(paste)))
+    }
+
+    /// Whether the process may look at the picture or files the user just pasted into a page of
+    /// it, once. Looking is also what opens taking the files, so the picker (which hands over the
+    /// paths) can only follow a look at the same paste.
+    fn take_look(&self, webview: WebViewId) -> bool {
+        let mut known = self.known.write();
+        known.pastes.retain(|_, paste| paste.at.elapsed() < PASTE_TIME);
+        (known.pastes.get_mut(&webview)).is_some_and(|paste| {
+            let looked = std::mem::take(&mut paste.can_look);
+            if looked {
+                paste.can_have_files = true;
+            }
+            looked
+        })
     }
 
     /// Whether this process has, or has had, a page in `webview`.
@@ -589,6 +636,9 @@ impl Rights {
         if request.is_drop && !self.known.write().drops.remove(&webview) {
             return false;
         }
+        if request.is_paste && !self.take_paste(webview, |paste| &mut paste.can_have_files) {
+            return false;
+        }
         self.has_webview(webview) && self.can_have(&request.origin)
     }
 
@@ -683,6 +733,11 @@ impl Rights {
             GetClipboardText(webview, ..) => {
                 matches!(self.kind, Kind::Extension(_)) ||
                     (self.has_webview(*webview) && was_there_input(*webview))
+            },
+            // Pictures and files are only for the page that the user pastes into, once. This also
+            // goes for the pages of extensions.
+            GetClipboardFiles(webview, ..) => {
+                self.has_webview(*webview) && self.take_look(*webview)
             },
             // All of these name a webview and either act on that tab (clipboard, dialogs, window
             // geometry, print, cursor, favicon, title, fullscreen), ask the user something as that
@@ -1479,8 +1534,65 @@ mod tests {
         // Owns the tab and there was input in it: allowed.
         note_input(other);
         assert!(rights.check_embedder_message(&clipboard(other)));
+        // That was no paste, so there are no pictures or files.
+        let files = |webview| {
+            let (callback, _receiver) = GenericCallback::new_blocking().unwrap();
+            EmbedderMsg::GetClipboardFiles(webview, callback)
+        };
+        assert!(!rights.check_embedder_message(&files(other)));
+        // After one, the process it was for gets them, once.
+        rights.note_paste(other);
+        assert!(!process_at("https://b.com/").check_embedder_message(&files(other)));
+        assert!(rights.check_embedder_message(&files(other)));
+        assert!(!rights.check_embedder_message(&files(other)));
+        assert!(rights.take_paste(other, |paste| &mut paste.can_have_files));
+        assert!(!rights.take_paste(other, |paste| &mut paste.can_have_files));
+        // Not in a tab where it has no page.
+        rights.note_paste(typed_in);
+        assert!(!rights.check_embedder_message(&files(typed_in)));
         // After the tab closes its input no longer authorizes a read.
         forget_input(other);
         assert!(!rights.check_embedder_message(&clipboard(other)));
+    }
+
+    // A paste lets a page take the files only after it has looked at the paste. A process cannot
+    // skip the look and reach the file picker, which is what hands over the paths — so files left
+    // from an earlier paste (another frame's, another origin's) can never be taken on a new paste.
+    #[test]
+    fn the_paste_file_picker_needs_a_look_first() {
+        let tab = TEST_WEBVIEW_ID;
+        let rights = process_at("https://a.com/");
+        rights.note_webview(tab);
+
+        let look = || {
+            let (callback, _receiver) = GenericCallback::new_blocking().unwrap();
+            EmbedderMsg::GetClipboardFiles(tab, callback)
+        };
+        let picker = || FilePickerRequest {
+            origin: url("https://a.com/").origin(),
+            current_paths: Vec::new(),
+            filter_patterns: Vec::new(),
+            allow_select_multiple: true,
+            accept_current_paths_for_testing: false,
+            select_directory: false,
+            is_drop: false,
+            is_paste: true,
+        };
+
+        // Freshly pasted into, but the process has not looked yet: the paste file picker is refused,
+        // so it cannot grab paths left from an earlier paste.
+        rights.note_paste(tab);
+        assert!(!rights.check_file_picker(tab, &mut picker()));
+        // Having looked (GetClipboardFiles), the paste picker is allowed once.
+        assert!(rights.check_embedder_message(&look()));
+        assert!(rights.check_file_picker(tab, &mut picker()));
+        // Only once per paste.
+        assert!(!rights.check_file_picker(tab, &mut picker()));
+
+        // A second paste again needs its own look before the picker.
+        rights.note_paste(tab);
+        assert!(!rights.check_file_picker(tab, &mut picker()));
+        assert!(rights.check_embedder_message(&look()));
+        assert!(rights.check_file_picker(tab, &mut picker()));
     }
 }

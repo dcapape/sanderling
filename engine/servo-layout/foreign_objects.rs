@@ -26,6 +26,7 @@ use style::values::generics::transform::{
 };
 use web_atoms::{LocalName, ns};
 
+use crate::container_queries::children_await_layout;
 use crate::containing_block::{ContainingBlock, ContainingBlockSize};
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
@@ -161,7 +162,8 @@ fn collect(
     depth: usize,
     objects: &mut Vec<ForeignObject>,
 ) {
-    if depth > MAX_DEPTH {
+    // The elements in a container have no styles before its first layout, see `container_queries`.
+    if depth > MAX_DEPTH || children_await_layout(parent) {
         return;
     }
     let is_switch = parent

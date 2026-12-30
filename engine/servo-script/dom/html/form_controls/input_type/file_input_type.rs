@@ -184,6 +184,7 @@ impl SpecificInputType for FileInputType {
                     accept_current_paths_for_testing,
                     select_directory: input.Webkitdirectory(),
                     is_drop: false,
+                    is_paste: false,
                 }),
                 None,
             );

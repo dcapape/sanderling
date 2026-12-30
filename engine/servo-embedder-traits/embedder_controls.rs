@@ -178,6 +178,8 @@ pub struct FilePickerRequest {
     pub select_directory: bool,
     /// Sanderling: whether this is for the files that the user has just dropped on the page.
     pub is_drop: bool,
+    /// Sanderling: whether this is for the files that the user has just pasted into the page.
+    pub is_paste: bool,
 }
 
 /// Request to the embedder to display a control for a `<select>` element.

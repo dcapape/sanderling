@@ -133,6 +133,12 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn position(&self) -> Option<f64> {
         None
     }
+    /// Sanderling: whether nobody can see the pictures. Playback goes on, but the player may leave
+    /// them out until this changes.
+    fn set_out_of_sight(&self, _out_of_sight: bool) {}
+    /// Sanderling: waits a moment for the first picture after pictures were left out, for a script
+    /// that reads it.
+    fn wait_for_picture(&self) {}
     /// If player's rendering draws using GL textures
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;

@@ -519,6 +519,17 @@ pub struct WorldMessage {
     pub body: String,
 }
 
+/// Sanderling: What the system clipboard has besides text.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub enum ClipboardFiles {
+    #[default]
+    None,
+    /// A picture, as a PNG file.
+    Picture(Vec<u8>),
+    /// Files that the user has copied. A [`FilePickerRequest`] with `is_paste` gets them.
+    Files,
+}
+
 /// Messages towards the embedder.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum EmbedderMsg {
@@ -550,6 +561,9 @@ pub enum EmbedderMsg {
     ClearClipboard(WebViewId),
     /// Gets system clipboard contents
     GetClipboardText(WebViewId, GenericCallback<Result<String, String>>),
+    /// Sanderling: The picture or the files in the system clipboard, for a page that the user
+    /// pastes into.
+    GetClipboardFiles(WebViewId, GenericCallback<ClipboardFiles>),
     /// Sets system clipboard contents
     SetClipboardText(WebViewId, String),
     /// Sanderling: a page wants to make or use a passkey. `ImmutableOrigin` is that of the page.

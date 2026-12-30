@@ -4,8 +4,8 @@
 
 //! Sanderling: `text-overflow: ellipsis`, `line-clamp` and `text-wrap: balance`.
 //!
-//! `line-clamp` counts the lines that are directly in its element, as almost all uses of it need.
-//! Lines of blocks further inside are not counted.
+//! `line-clamp` counts the lines of all blocks in its block formatting context. Boxes that have a
+//! formatting context of their own, such as flex containers and floats, are not counted.
 
 use app_units::Au;
 use atomic_refcell::AtomicRefCell;
@@ -39,15 +39,78 @@ pub(crate) struct Shortening {
     max_lines: Option<usize>,
 }
 
+/// Counts the lines of the blocks in a block formatting context with `line-clamp`.
+#[derive(Clone)]
+pub(crate) struct LineClamp {
+    /// The number of the last line that shows.
+    max_lines: usize,
+    line_count: usize,
+    /// Whether anything is known to follow the last one that shows, in whatever block.
+    more_follows: bool,
+    /// Whether the last line that shows has no ellipsis yet, though it needs one.
+    lacks_ellipsis: bool,
+    contains_floats: bool,
+}
+
+impl LineClamp {
+    pub(crate) fn new(max_lines: usize, more_follows: bool, contains_floats: bool) -> Self {
+        Self {
+            max_lines,
+            line_count: 0,
+            more_follows,
+            lacks_ellipsis: false,
+            contains_floats,
+        }
+    }
+
+    /// Whether the last line that shows has been laid out.
+    pub(crate) fn is_reached(&self) -> bool {
+        self.line_count >= self.max_lines
+    }
+
+    /// Whether there are floats in the block formatting context.
+    pub(super) fn contains_floats(&self) -> bool {
+        self.contains_floats
+    }
+
+    /// The last line of a block only gets an ellipsis if something is in the blocks after it.
+    /// Once that is found, the layout has to be done again.
+    pub(crate) fn lacks_ellipsis(&self) -> bool {
+        self.lacks_ellipsis
+    }
+
+    /// Called for a line, or a block with a height, after the last line that shows.
+    pub(crate) fn more_follows(&mut self) {
+        if !self.more_follows {
+            self.more_follows = true;
+            self.lacks_ellipsis = true;
+        }
+    }
+
+    /// Counts a line. The result says whether it is the last one that shows, and whether it is
+    /// known that something follows.
+    fn count_line(&mut self, is_last_in_block: bool) -> (bool, bool) {
+        self.line_count += 1;
+        let more_follows = self.more_follows || !is_last_in_block;
+        if self.line_count == self.max_lines {
+            self.more_follows = more_follows;
+        } else if self.line_count > self.max_lines {
+            self.more_follows();
+        }
+        (self.line_count == self.max_lines, more_follows)
+    }
+}
+
 impl Shortening {
     pub(crate) fn new(style: &ComputedValues) -> Self {
-        if style.get_box().overflow_x == Overflow::Visible {
-            return Self::default();
-        }
+        let is_visible = style.get_box().overflow_x == Overflow::Visible;
         let clamp = &style.get_box().line_clamp;
         // The older `-webkit-line-clamp` needs the older `display` as well.
-        let is_clamped = !clamp.webkit_legacy ||
-            style.get_box().display.inside() == DisplayInside::WebkitBox;
+        let is_clamped = if clamp.webkit_legacy {
+            style.get_box().display.inside() == DisplayInside::WebkitBox
+        } else {
+            !is_visible
+        };
         let max_lines = clamp
             .max_lines
             .lines
@@ -55,10 +118,11 @@ impl Shortening {
             .filter(|_| is_clamped)
             .map(|lines| lines.0.max(1) as usize);
         Self {
-            long_lines: matches!(
-                style.get_text().text_overflow.second,
-                TextOverflowSide::Ellipsis
-            ),
+            long_lines: !is_visible &&
+                matches!(
+                    style.get_text().text_overflow.second,
+                    TextOverflowSide::Ellipsis
+                ),
             max_lines,
         }
     }
@@ -69,6 +133,19 @@ impl Shortening {
         Self {
             max_lines: None,
             ..Self::new(parent_style)
+        }
+    }
+
+    /// The number of the last line that shows.
+    pub(crate) fn max_lines(self) -> Option<usize> {
+        self.max_lines
+    }
+
+    /// The lines are counted together with those of other blocks.
+    pub(super) fn with_line_clamp(self, line_clamp: &LineClamp) -> Self {
+        Self {
+            max_lines: Some(line_clamp.max_lines.saturating_sub(line_clamp.line_count)),
+            ..self
         }
     }
 
@@ -104,8 +181,6 @@ impl Shortening {
 pub(super) struct ShortenedLine {
     /// Where the whole text would have ended.
     pub inline_end_before: Au,
-    /// Whether `line-clamp` makes it the last one.
-    pub is_clamped: bool,
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -115,14 +190,25 @@ impl InlineFormattingContextLayout<'_> {
             return None;
         }
         self.line_count += 1;
-        let is_clamped = !is_last && self.shortening.max_lines == Some(self.line_count);
+        let line_clamp = self
+            .sequential_layout_state
+            .as_mut()
+            .and_then(|state| state.line_clamp.as_mut());
+        let (is_last_to_show, more_follows) = match line_clamp {
+            Some(line_clamp) => line_clamp.count_line(is_last),
+            None => (
+                self.shortening.max_lines == Some(self.line_count),
+                !is_last,
+            ),
+        };
+        self.ends_at_current_line = is_last_to_show;
+        let is_clamped = is_last_to_show && more_follows;
         let is_too_long = self.shortening.long_lines &&
             // Rounding can make text that fits exactly a tiny bit longer.
             self.current_line.inline_position > self.available_line_space() + Au(2);
         let inline_end_before = self.current_line.inline_position;
         ((is_clamped || is_too_long) && self.end_line_with_ellipsis()).then_some(ShortenedLine {
             inline_end_before,
-            is_clamped,
         })
     }
 
@@ -279,6 +365,13 @@ impl TextRunLineItem {
 }
 
 impl InlineFormattingContext {
+    /// Whether there are blocks among the text, as in `<span>text<div>block</div></span>`.
+    pub(crate) fn contains_blocks(&self) -> bool {
+        self.inline_items
+            .iter()
+            .any(|item| matches!(item, InlineItem::BlockLevel(..)))
+    }
+
     /// Whether `text-wrap: balance` applies and can be done by laying out the lines again.
     pub(super) fn can_balance(&self, style: &ComputedValues) -> bool {
         style.get_inherited_text().text_wrap_style == TextWrapStyle::Balance &&

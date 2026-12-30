@@ -2,6 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::path::PathBuf;
+
+use embedder_traits::ClipboardFiles;
+use image::RgbaImage;
 use servo_base::generic_channel::GenericCallback;
 
 use crate::WebView;
@@ -42,6 +46,69 @@ impl Drop for StringRequest {
     }
 }
 
+/// Sanderling: A question for the picture or the files in the system clipboard, which the user has
+/// just pasted into a page. Without an answer, there are none.
+pub struct ClipboardFilesRequest {
+    webview: WebView,
+    result_sender: Option<GenericCallback<ClipboardFiles>>,
+}
+
+impl ClipboardFilesRequest {
+    pub(crate) fn new(webview: WebView, result_sender: GenericCallback<ClipboardFiles>) -> Self {
+        Self {
+            webview,
+            result_sender: Some(result_sender),
+        }
+    }
+
+    /// The page can read these files from now on. Folders are left out.
+    pub fn files(mut self, mut files: Vec<PathBuf>) {
+        files.retain(|file| file.is_file());
+        if !files.is_empty() {
+            self.webview.set_pasted_files(files);
+            self.send(ClipboardFiles::Files);
+        }
+    }
+
+    pub fn picture(mut self, mut picture: RgbaImage) {
+        // Some programs on Windows leave the part for transparency empty.
+        if picture.pixels().all(|pixel| pixel[3] == 0) {
+            picture.pixels_mut().for_each(|pixel| pixel[3] = 255);
+        }
+        let Some(result_sender) = self.result_sender.take() else {
+            return;
+        };
+        // This takes a moment for a picture of the whole screen.
+        std::thread::spawn(move || {
+            let _ = result_sender.send(match png(&picture) {
+                Some(png) => ClipboardFiles::Picture(png),
+                None => ClipboardFiles::None,
+            });
+        });
+    }
+
+    fn send(&mut self, files: ClipboardFiles) {
+        if let Some(result_sender) = self.result_sender.take() {
+            let _ = result_sender.send(files);
+        }
+    }
+}
+
+impl Drop for ClipboardFilesRequest {
+    fn drop(&mut self) {
+        self.send(ClipboardFiles::None);
+    }
+}
+
+fn png(picture: &RgbaImage) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut png = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive);
+    picture.write_with_encoder(encoder).ok()?;
+    Some(png)
+}
+
 /// A delegate that is responsible for accessing the system clipboard. On Mac, Windows, and
 /// Linux if the `clipboard` feature is enabled, a default delegate is automatically used
 /// that implements clipboard support. An embedding application can override this delegate
@@ -54,6 +121,9 @@ pub trait ClipboardDelegate {
     /// retrieved the embedder should call [`StringRequest::success`] with the text or
     /// [`StringRequest::failure`] with a failure message.
     fn get_text(&self, _webview: WebView, _request: StringRequest) {}
+
+    /// Sanderling: A request to get the picture or the files in the system clipboard.
+    fn get_files(&self, _webview: WebView, _request: ClipboardFilesRequest) {}
 
     /// A request to set the text contents of the system clipboard to `new_contents`.
     fn set_text(&self, _webview: WebView, _new_contents: String) {}
@@ -68,6 +138,10 @@ impl ClipboardDelegate for DefaultClipboardDelegate {
 
     fn get_text(&self, _webview: WebView, request: StringRequest) {
         clipboard::get_text(request);
+    }
+
+    fn get_files(&self, _webview: WebView, request: ClipboardFilesRequest) {
+        clipboard::get_files(request);
     }
 
     fn set_text(&self, _webview: WebView, new_contents: String) {
@@ -117,9 +191,10 @@ mod clipboard {
     use std::sync::OnceLock;
 
     use arboard::Clipboard;
+    use image::RgbaImage;
     use parking_lot::Mutex;
 
-    use super::StringRequest;
+    use super::{ClipboardFilesRequest, StringRequest};
     use crate::clipboard_delegate::fallback_clipboard;
 
     /// A shared clipboard for use by the [`DefaultClipboardDelegate`](super::DefaultClipboardDelegate).
@@ -151,6 +226,23 @@ mod clipboard {
         fallback_clipboard::get_text(request);
     }
 
+    pub(super) fn get_files(request: ClipboardFilesRequest) {
+        // A file manager may also give the icon of a file as a picture.
+        if let Ok(files) = with_shared_clipboard(|clipboard| clipboard.get().file_list()) &&
+            !files.is_empty()
+        {
+            request.files(files);
+        } else if let Ok(picture) = with_shared_clipboard(|clipboard| clipboard.get_image()) &&
+            let Some(picture) = RgbaImage::from_raw(
+                picture.width as u32,
+                picture.height as u32,
+                picture.bytes.into_owned(),
+            )
+        {
+            request.picture(picture);
+        }
+    }
+
     pub(super) fn set_text(new_contents: String) {
         if with_shared_clipboard(|clipboard| clipboard.set_text(&new_contents)).is_err() {
             fallback_clipboard::set_text(new_contents);
@@ -160,7 +252,7 @@ mod clipboard {
 
 #[cfg(all(feature = "clipboard", target_env = "ohos"))]
 mod clipboard {
-    use super::StringRequest;
+    use super::{ClipboardFilesRequest, StringRequest};
     use crate::clipboard_delegate::fallback_clipboard;
 
     pub(super) fn clear() {
@@ -185,6 +277,8 @@ mod clipboard {
         }
     }
 
+    pub(super) fn get_files(_: ClipboardFilesRequest) {}
+
     pub(super) fn set_text(new_contents: String) {
         if let Err(error) = ohos_pasteboard::set_text(&new_contents) {
             log::warn!(
@@ -200,7 +294,7 @@ mod clipboard {
     all(feature = "clipboard", target_os = "android")
 ))]
 mod clipboard {
-    use super::StringRequest;
+    use super::{ClipboardFilesRequest, StringRequest};
     use crate::clipboard_delegate::fallback_clipboard;
 
     pub(super) fn clear() {
@@ -210,6 +304,8 @@ mod clipboard {
     pub(super) fn get_text(request: StringRequest) {
         fallback_clipboard::get_text(request);
     }
+
+    pub(super) fn get_files(_: ClipboardFilesRequest) {}
 
     pub(super) fn set_text(new_contents: String) {
         fallback_clipboard::set_text(new_contents);
