@@ -9,11 +9,15 @@ pub mod ad_block;
 pub mod bench;
 pub mod crashes;
 pub mod downloads;
+pub mod engine;
 pub mod extensions;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod flatpak;
 pub mod identity;
 pub mod local_network;
 pub mod measure;
 pub mod memory;
+pub mod other_apps;
 pub mod pop_ups;
 #[cfg(windows)]
 pub mod processes;

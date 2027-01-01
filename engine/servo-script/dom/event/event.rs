@@ -42,8 +42,11 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
+use crate::dom::focusevent::FocusEvent;
+use crate::event_loop::recording::{self, Kind};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
+use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
@@ -328,6 +331,16 @@ impl Event {
             if let Some(window) = target.global().downcast::<Window>() {
                 window.mark_has_dispatched_input_event();
             }
+        }
+
+        // Sanderling: animations of drawings can begin with an event.
+        if let Some(node) = target.downcast::<Node>() {
+            node.owner_doc().animation_manager().drawings().hear_of_event(
+                cx,
+                node,
+                &self.type_(),
+                self.bubbles.get(),
+            );
         }
 
         let mut target = DomRoot::from_ref(target);
@@ -697,7 +710,9 @@ impl Event {
         // https://w3c.github.io/uievents/#default-action
         // https://dom.spec.whatwg.org/#action-versus-occurance
         if !self.DefaultPrevented() {
-            if self.is::<KeyboardEvent>() {
+            // Added for Sanderling: focus events too. A text field in a shadow tree otherwise never
+            // hears of them, so it kept its caret and had no input method.
+            if self.is::<KeyboardEvent>() || self.is::<FocusEvent>() {
                 // For keyboard events, use the original dispatch target rather than
                 // event.GetTarget(). Composed keyboard events may retarget across
                 // shadow boundaries, but the default action (character input, Tab
@@ -744,7 +759,17 @@ impl Event {
                 // Step 12.1. If event’s canceled flag is unset, then run activationTarget’s
                 // activation behavior with event.
                 if !self.DefaultPrevented() {
-                    activatable.activation_behavior(cx, self, &target);
+                    // Added for Sanderling. `target` can be a shadow host by now, so the label
+                    // itself can't tell.
+                    let is_for_something_in_a_label = activation_target
+                        .downcast::<HTMLLabelElement>()
+                        .zip(original_target.downcast::<Node>())
+                        .is_some_and(|(label, node)| {
+                            label.has_interactive_content_around(cx.no_gc(), node)
+                        });
+                    if !is_for_something_in_a_label {
+                        activatable.activation_behavior(cx, self, &target);
+                    }
                 }
                 // Step 12.2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run
                 // activationTarget’s legacy-canceled-activation behavior.
@@ -901,6 +926,11 @@ impl Event {
         };
 
         &*target_node.GetRootNode(&GetRootNodeOptions::empty()) != shadow_root.upcast::<Node>()
+    }
+
+    /// Added for Sanderling: sets the canceled flag, also if a listener could not.
+    pub(crate) fn cancel(&self) {
+        self.set_flags(EventFlags::Canceled);
     }
 
     /// <https://dom.spec.whatwg.org/#set-the-canceled-flag>
@@ -1492,6 +1522,7 @@ fn inner_invoke(
         //     Step 2.10.2 Set legacyOutputDidListenersThrowFlag if given.
         #[cfg(feature = "devtools")]
         let marker = TimelineMarker::start("DOMEvent".to_owned());
+        let _note = recording::note(Kind::Event, || (event.type_().to_string(), String::new()));
         if compiled_listener
             .call_or_handle_event(cx, &event_target, event, ExceptionHandling::Report)
             .is_err() &&

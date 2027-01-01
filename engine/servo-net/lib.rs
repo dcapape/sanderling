@@ -4,7 +4,10 @@
 
 #![deny(unsafe_code)]
 
+pub mod apart;
 pub mod async_runtime;
+/// Added for Sanderling.
+pub mod calls;
 pub mod connector;
 pub mod cookie_access;
 pub mod cookie;
@@ -21,8 +24,10 @@ pub mod http_cache;
 pub mod http_loader;
 pub mod image_cache;
 mod inline_svg;
+pub mod inspector;
 pub mod link_guesses;
 pub mod local_directory_listing;
+mod outside_links;
 mod page_order;
 pub mod preconnect;
 pub mod protocols;
@@ -31,6 +36,7 @@ pub mod request_filter;
 pub mod request_interceptor;
 pub mod resource_thread;
 pub mod saved_cookies;
+pub(crate) mod service_workers;
 pub mod subresource_integrity;
 pub mod written_pages;
 #[cfg(feature = "test-util")]

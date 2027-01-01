@@ -225,11 +225,14 @@ name = "webview"
 path = "tests/webview.rs"
 
 # Added for Sanderling.
+[dependencies.sanderling-calls]
+path = "../../calls"
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["serde"]
 
 [dependencies.bitflags]
@@ -449,7 +452,7 @@ optional = true
 package = "servo-webxr-api"
 
 [dev-dependencies.accesskit_consumer]
-version = "0.35.0"
+version = "0.39.3"
 
 [dev-dependencies.content-security-policy]
 version = "0.9"

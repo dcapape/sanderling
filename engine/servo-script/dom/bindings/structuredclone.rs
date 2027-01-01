@@ -28,6 +28,7 @@ use js::rust::wrappers2::{
 };
 use js::rust::{
     CustomAutoRooterGuard, HandleValue, JSAutoStructuredCloneBufferWrapper, MutableHandleValue,
+    SharedObjects, set_shared_objects, shared_objects,
 };
 use rustc_hash::FxHashMap;
 use script_bindings::conversions::IDLInterface;
@@ -38,7 +39,7 @@ use script_bindings::structuredclone::{
 };
 use servo_base::id::{Index, NamespaceIndex, PipelineNamespaceId};
 use servo_constellation_traits::{
-    Serializable as SerializableInterface, StructuredSerializedData,
+    Serializable as SerializableInterface, SharedWithClone, StructuredSerializedData,
     Transferrable as TransferrableInterface,
 };
 use strum::IntoEnumIterator;
@@ -188,12 +189,14 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
 
     // 2. Get the transferred object from its storage, using the key.
     let objects = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let objects_map = objects
-        .as_mut()
-        .expect("The SC holder does not have any relevant objects");
-    let serialized = objects_map
-        .remove(&id)
-        .expect("No object to be deserialized found.");
+    // Changed for Sanderling: Servo ended the page here. The history keeps `history.state` without
+    // files and pictures.
+    let Some((objects_map, serialized)) = objects.as_mut().and_then(|objects_map| {
+        let serialized = objects_map.remove(&id)?;
+        Some((objects_map, serialized))
+    }) else {
+        return ptr::null_mut();
+    };
     if objects_map.is_empty() {
         *objects = None;
     }
@@ -647,6 +650,46 @@ pub(crate) fn write(
     message: HandleValue,
     transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
 ) -> Fallible<StructuredSerializedData> {
+    write_with_policy(cx, message, transfer, &NOTHING_SHARED)
+}
+
+/// Sanderling: like [`write`], for data that goes to a global of the same process or to another
+/// one of its agents. If `global` is isolated, it may share memory and WebAssembly modules that
+/// way. [`read`] gives them only to globals that are isolated too.
+pub(crate) fn write_shared(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    message: HandleValue,
+    transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
+) -> Fallible<StructuredSerializedData> {
+    write_with_policy(cx, message, transfer, policy_of(global))
+}
+
+const NOTHING_SHARED: CloneDataPolicy = CloneDataPolicy {
+    allowIntraClusterClonableSharedObjects_: false,
+    allowSharedMemoryObjects_: false,
+};
+
+const ALL_SHARED: CloneDataPolicy = CloneDataPolicy {
+    allowIntraClusterClonableSharedObjects_: true,
+    allowSharedMemoryObjects_: true,
+};
+
+/// What clones may share that `global` writes or reads.
+fn policy_of(global: &GlobalScope) -> &'static CloneDataPolicy {
+    if script_bindings::shared_memory::is_isolated(&global.origin()) {
+        &ALL_SHARED
+    } else {
+        &NOTHING_SHARED
+    }
+}
+
+fn write_with_policy(
+    cx: &mut JSContext,
+    message: HandleValue,
+    transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
+    policy: &CloneDataPolicy,
+) -> Fallible<StructuredSerializedData> {
     unsafe {
         rooted!(&in(cx) let mut val = UndefinedValue());
         if let Some(transfer) = transfer {
@@ -660,16 +703,12 @@ pub(crate) fn write(
             &STRUCTURED_CLONE_CALLBACKS,
         );
         let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
-        let policy = CloneDataPolicy {
-            allowIntraClusterClonableSharedObjects_: false,
-            allowSharedMemoryObjects_: false,
-        };
         let result = JS_WriteStructuredClone(
             cx,
             message,
             scdata,
             StructuredCloneScope::DifferentProcess,
-            &policy,
+            policy,
             &STRUCTURED_CLONE_CALLBACKS,
             sc_writer_ptr as *mut raw::c_void,
             val.handle(),
@@ -689,6 +728,8 @@ pub(crate) fn write(
         CopyJSStructuredCloneData(scdata, data.as_mut_ptr());
         data.set_len(nbytes);
 
+        let shared = Some(shared_objects(scdata)).filter(|shared| !shared.is_empty());
+
         let data = StructuredSerializedData {
             serialized: data,
             ports: sc_writer.ports.take(),
@@ -707,6 +748,7 @@ pub(crate) fn write(
             offscreen_canvases: sc_writer.offscreen_canvases.take(),
             image_data: sc_writer.image_data.take(),
             crypto_keys: sc_writer.crypto_keys.take(),
+            shared: SharedWithClone::new(shared),
         };
 
         Ok(data)
@@ -789,6 +831,9 @@ pub(crate) fn read(
             data.serialized.len(),
             scdata,
         );
+        if let Some(shared) = data.shared.get::<SharedObjects>() {
+            set_shared_objects(scdata, shared.clone());
+        }
 
         let result = JS_ReadStructuredClone(
             cx,
@@ -796,10 +841,7 @@ pub(crate) fn read(
             JS_STRUCTURED_CLONE_VERSION,
             StructuredCloneScope::DifferentProcess,
             rval,
-            &CloneDataPolicy {
-                allowIntraClusterClonableSharedObjects_: false,
-                allowSharedMemoryObjects_: false,
-            },
+            policy_of(global),
             &STRUCTURED_CLONE_CALLBACKS,
             sc_reader_ptr as *mut raw::c_void,
         );

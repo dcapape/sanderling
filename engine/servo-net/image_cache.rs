@@ -117,27 +117,165 @@ fn svg_attributes(text: &str, mut at: usize) -> impl Iterator<Item = (&str, Rang
     })
 }
 
-/// Sanderling: whether an SVG file says how wide and how high it is. Percentages say nothing. Files
-/// without a `viewBox` count as having both, as there is no aspect ratio to go by.
-fn has_width_and_height(bytes: &[u8]) -> (bool, bool) {
+/// Sanderling: what the first tag of an SVG file says about the size of the drawing.
+struct SvgSizes {
+    /// Whether it says how wide and how high the drawing is. Percentages say nothing.
+    has_width: bool,
+    has_height: bool,
+    view_box: Option<ViewBox>,
+}
+
+/// Sanderling: the size of an SVG file's `viewBox`, and where its `preserveAspectRatio` puts it.
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+struct ViewBox {
+    width: f32,
+    height: f32,
+    /// Which part of the free space comes before the drawing. `None` if it fills all of its box,
+    /// whatever that does to its shape.
+    align: Option<(f32, f32)>,
+    /// Whether the box is covered, and what is left over cut off.
+    slice: bool,
+}
+
+impl ViewBox {
+    /// How much larger the drawing gets in a box of this size, and where it begins.
+    fn place(&self, (width, height): (f32, f32), align: (f32, f32)) -> (f32, f32, f32) {
+        let (x, y) = (width / self.width, height / self.height);
+        let scale = if self.slice { x.max(y) } else { x.min(y) };
+        (
+            scale,
+            (width - self.width * scale) * align.0,
+            (height - self.height * scale) * align.1,
+        )
+    }
+
+    /// What takes the drawing from a box of the size `from`, for which it was made, to one of the
+    /// size `to`.
+    fn transform(&self, from: (f32, f32), to: (f32, f32)) -> Option<tiny_skia::Transform> {
+        let align = self.align?;
+        let (old_scale, old_x, old_y) = self.place(from, align);
+        let (new_scale, new_x, new_y) = self.place(to, align);
+        let scale = new_scale / old_scale;
+        let transform = tiny_skia::Transform::from_row(
+            scale,
+            0.,
+            0.,
+            scale,
+            new_x - old_x * scale,
+            new_y - old_y * scale,
+        );
+        transform.is_valid().then_some(transform)
+    }
+}
+
+fn svg_sizes(bytes: &[u8]) -> SvgSizes {
     let text = String::from_utf8_lossy(bytes);
+    let mut sizes = SvgSizes {
+        has_width: false,
+        has_height: false,
+        view_box: None,
+    };
     let Some(start) = text.find("<svg") else {
         // With a namespace prefix, or compressed.
-        return (true, true);
+        sizes.has_width = true;
+        sizes.has_height = true;
+        return sizes;
     };
-    let (mut has_width, mut has_height, mut has_view_box) = (false, false, false);
+    let mut preserve_aspect_ratio = "";
     for (name, value) in svg_attributes(&text, start + "<svg".len()) {
+        let value = text[value].trim();
         match name {
-            "width" => has_width = !text[value].trim_end().ends_with('%'),
-            "height" => has_height = !text[value].trim_end().ends_with('%'),
-            "viewBox" => has_view_box = true,
+            "width" => sizes.has_width = !value.ends_with('%'),
+            "height" => sizes.has_height = !value.ends_with('%'),
+            "viewBox" => {
+                let numbers: Vec<f32> = value
+                    .split([',', ' ', '\t', '\n', '\r'])
+                    .filter(|number| !number.is_empty())
+                    .map_while(|number| number.parse().ok())
+                    .collect();
+                if let [_, _, width, height] = numbers[..] &&
+                    width > 0. &&
+                    height > 0. &&
+                    (width / height).is_normal()
+                {
+                    sizes.view_box = Some(ViewBox {
+                        width,
+                        height,
+                        align: None,
+                        slice: false,
+                    });
+                }
+            },
+            "preserveAspectRatio" => preserve_aspect_ratio = value,
             _ => {},
         }
     }
-    if has_view_box {
-        (has_width, has_height)
-    } else {
-        (true, true)
+    if let Some(view_box) = &mut sizes.view_box {
+        let mut words = preserve_aspect_ratio.split_ascii_whitespace();
+        let align = words.next().unwrap_or_default();
+        let part = |min: &str, max: &str| {
+            if align.contains(min) {
+                0.
+            } else if align.contains(max) {
+                1.
+            } else {
+                0.5
+            }
+        };
+        view_box.align = (align != "none").then(|| (part("xMin", "xMax"), part("YMin", "YMax")));
+        view_box.slice = words.next() == Some("slice");
+    }
+    sizes
+}
+
+/// Sanderling: an SVG file with another width and height. The drawing library has a setting for this,
+/// but does not look at it when it finds out how large the file is.
+fn with_size(bytes: &[u8], width: f32, height: f32) -> Option<String> {
+    let mut text = str::from_utf8(bytes).ok()?.to_owned();
+    let root = text.find("<svg")? + "<svg".len();
+    for (name, length) in [("width", width), ("height", height)] {
+        let old = svg_attributes(&text, root).find(|(other, _)| *other == name);
+        match old.map(|(_, value)| value) {
+            Some(value) => text.replace_range(value, &length.to_string()),
+            None => text.insert_str(root, &format!(" {name}=\"{length}\"")),
+        }
+    }
+    Some(text)
+}
+
+/// Sanderling: an SVG file whose contents go by the size that it gets on the page, as it has no
+/// `viewBox` and does not say how large it is. Dashed borders are often made in this way.
+#[derive(Clone, MallocSizeOf)]
+struct FlexibleSvg {
+    #[conditional_malloc_size_of]
+    bytes: Arc<Vec<u8>>,
+    #[ignore_malloc_size_of = "Measured in the image cache"]
+    options: Arc<usvg::Options<'static>>,
+}
+
+impl FlexibleSvg {
+    fn tree(&self, width: f32, height: f32) -> Option<usvg::Tree> {
+        let text = with_size(&self.bytes, width, height)?;
+        let resolvers = self.options.clone();
+        let fallback = self.options.clone();
+        let options = usvg::Options {
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
+            font_resolver: usvg::FontResolver {
+                select_font: Box::new(move |font, database| {
+                    (resolvers.font_resolver.select_font)(font, database)
+                }),
+                select_fallback: Box::new(move |char, ids, database| {
+                    (fallback.font_resolver.select_fallback)(char, ids, database)
+                }),
+            },
+            fontdb: self.options.fontdb.clone(),
+            max_depth: MAX_SVG_DEPTH,
+            ..usvg::Options::default()
+        };
+        usvg::Tree::from_str(&text, &options).ok()
     }
 }
 
@@ -163,13 +301,44 @@ fn svg_with_view(bytes: &[u8], id: &str) -> Option<String> {
     })
 }
 
+/// Sanderling: draws an SVG file in its own size, for copying it. Returns the width, the height and
+/// the pixels with red, green, blue and alpha. None for files with text, which has no fonts here.
+pub fn draw_svg_file(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if String::from_utf8_lossy(bytes).contains("<text") {
+        return None;
+    }
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+    let drawn = std::panic::catch_unwind(|| {
+        // As for the SVG files of pages: no other files, and not too deep.
+        let options = usvg::Options {
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
+            max_depth: MAX_SVG_DEPTH,
+            ..Default::default()
+        };
+        let tree = parse_svg_document_in_memory(bytes, Arc::new(options)).ok()?;
+        let size = tree.size();
+        let most = MAX_SVG_PIXMAP_DIMENSION as f32;
+        let scale = (most / size.width().max(size.height())).min(1.);
+        let side = |length: f32| (length * scale).round().max(1.) as u32;
+        let mut pixmap = tiny_skia::Pixmap::new(side(size.width()), side(size.height()))?;
+        let transform = tiny_skia::Transform::from_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        Some((pixmap.width(), pixmap.height(), pixmap.take_demultiplied()))
+    });
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+    drawn.ok().flatten()
+}
+
 fn decode_bytes_sync(
     key: LoadKey,
     bytes: &[u8],
     fragment: Option<&str>,
     cors: CorsStatus,
     content_type: Option<Mime>,
-    usvg_options: Arc<usvg::Options>,
+    usvg_options: Arc<usvg::Options<'static>>,
 ) -> DecoderMsg {
     let is_svg_document = content_type.is_some_and(|content_type| {
         (
@@ -182,15 +351,25 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         let view = fragment.and_then(|id| svg_with_view(bytes, id));
         let bytes = view.as_deref().map_or(bytes, str::as_bytes);
-        parse_svg_document_in_memory(bytes, usvg_options)
+        parse_svg_document_in_memory(bytes, usvg_options.clone())
             .ok()
             .map(|svg_tree| {
-                let (has_width, has_height) = has_width_and_height(bytes);
+                let SvgSizes {
+                    has_width,
+                    has_height,
+                    view_box,
+                } = svg_sizes(bytes);
+                let has_ratio = view_box.is_some() || has_width && has_height;
                 DecodedImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
                     cors_status: cors,
                     has_width,
                     has_height,
+                    view_box,
+                    flexible: (!has_ratio).then(|| FlexibleSvg {
+                        bytes: Arc::new(bytes.to_vec()),
+                        options: usvg_options,
+                    }),
                 })
             })
     } else {
@@ -372,6 +551,9 @@ struct VectorImageData {
     cors_status: CorsStatus,
     has_width: bool,
     has_height: bool,
+    view_box: Option<ViewBox>,
+    /// Set if it has no aspect ratio.
+    flexible: Option<FlexibleSvg>,
 }
 
 impl std::fmt::Debug for VectorImageData {
@@ -845,10 +1027,30 @@ impl ImageCacheStore {
             },
             LoadResult::LoadedVectorImage(vector_image) => {
                 self.vector_images.insert(key, vector_image.clone());
-                let natural_dimensions = vector_image.svg_tree.size().to_int_size();
+                // Sanderling: a side about which the file says nothing follows from the other one.
+                let size = vector_image.svg_tree.size();
+                let (has_width, has_height) = (vector_image.has_width, vector_image.has_height);
+                let view_box = vector_image.view_box.map(|it| (it.width, it.height));
+                let ((width, height), ratio) = match view_box {
+                    Some((width, height)) if !(has_width && has_height) => {
+                        let ratio = width / height;
+                        let sizes = if has_width {
+                            (size.width(), size.width() / ratio)
+                        } else if has_height {
+                            (size.height() * ratio, size.height())
+                        } else {
+                            (width, height)
+                        };
+                        (sizes, Some(ratio))
+                    },
+                    _ => (
+                        (size.width(), size.height()),
+                        (vector_image.flexible.is_none()).then(|| size.width() / size.height()),
+                    ),
+                };
                 let metadata = ImageMetadata {
-                    width: natural_dimensions.width(),
-                    height: natural_dimensions.height(),
+                    width: (width.round() as u32).max(1),
+                    height: (height.round() as u32).max(1),
                 };
 
                 let vector_image = VectorImage {
@@ -859,6 +1061,7 @@ impl ImageCacheStore {
                     load_time: pending_load.response_end,
                     has_width: vector_image.has_width,
                     has_height: vector_image.has_height,
+                    ratio,
                 };
                 ImageResponse::Loaded(Image::Vector(vector_image), url.unwrap())
             },
@@ -1270,10 +1473,11 @@ impl ImageCache for ImageCacheImpl {
         &self,
         image_id: PendingImageId,
         requested_size: DeviceIntSize,
+        scale: f32,
         svg_id: Option<Uuid>,
     ) -> RasterizationResult {
         let mut store = self.store.lock();
-        let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
+        let Some(mut vector_image) = store.vector_images.get(&image_id).cloned() else {
             warn!("Unknown image id {image_id:?} requested for rasterization");
             return RasterizationResult::InvalidSvgParameters;
         };
@@ -1301,6 +1505,16 @@ impl ImageCache for ImageCacheImpl {
             store
                 .svg_rasterization_task_store
                 .remove_all_for_id(old_mapped_image_id);
+        }
+
+        // Sanderling: a drawing without an aspect ratio takes the size that it is shown in.
+        if let Some(flexible) = &vector_image.flexible &&
+            let Some(tree) = flexible.tree(
+                requested_size.width as f32 / scale,
+                requested_size.height as f32 / scale,
+            )
+        {
+            vector_image.svg_tree = Arc::new(tree);
         }
 
         let natural_size = vector_image.svg_tree.size().to_int_size();
@@ -1345,10 +1559,32 @@ impl ImageCache for ImageCacheImpl {
         let is_quick = is_quick_to_draw(&vector_image.svg_tree, requested_size);
         let shared_store = self.store.clone();
         let rasterize = move || {
-            let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
+            let to = (
+                tinyskia_requested_size.width() as f32,
+                tinyskia_requested_size.height() as f32,
             );
+            // Sanderling: a drawing keeps its shape in a box of another shape, unless its file says
+            // otherwise. Drawings in the page itself were already made for their box.
+            let kept = vector_image
+                .view_box
+                .filter(|_| svg_id.is_none() && vector_image.flexible.is_none())
+                .and_then(|view_box| {
+                    // The size that was asked for, which may be larger than a picture can be.
+                    let asked = (requested_size.width as f32, requested_size.height as f32);
+                    let size = vector_image.svg_tree.size();
+                    let (width, height) = (size.width(), size.height());
+                    // The box is a whole number of pixels, so it is never exactly of its shape.
+                    let differs = (asked.0 / width * height - asked.1).abs() > 1. &&
+                        (asked.1 / height * width - asked.0).abs() > 1.;
+                    let transform = differs.then(|| view_box.transform((width, height), asked))??;
+                    Some(transform.post_scale(to.0 / asked.0, to.1 / asked.1))
+                });
+            let transform = kept.unwrap_or_else(|| {
+                tiny_skia::Transform::from_scale(
+                    to.0 / natural_size.width() as f32,
+                    to.1 / natural_size.height() as f32,
+                )
+            });
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
                 tinyskia_requested_size.height(),
@@ -1622,6 +1858,48 @@ impl ImageCache for ImageCacheImpl {
 
     fn inline_svg_image(&self, id: &Uuid, svg_box: InlineSvgBox) -> Option<InlineSvgImage> {
         self.inline_svgs.image(id, svg_box)
+    }
+
+    fn draw_vector_image(
+        &self,
+        image_id: PendingImageId,
+        box_size: (f32, f32),
+        size: DeviceIntSize,
+    ) -> Option<Vec<u8>> {
+        let mut vector_image = self.store.lock().vector_images.get(&image_id).cloned()?;
+        if let Some(flexible) = &vector_image.flexible &&
+            let Some(tree) = flexible.tree(box_size.0, box_size.1)
+        {
+            vector_image.svg_tree = Arc::new(tree);
+        }
+        let natural = vector_image.svg_tree.size();
+        let natural = (natural.width(), natural.height());
+        // As in `rasterize_vector_image`: a drawing keeps its shape in a box of another shape.
+        let transform = vector_image
+            .view_box
+            .filter(|_| {
+                vector_image.flexible.is_none() &&
+                    (box_size.0 / natural.0 * natural.1 - box_size.1).abs() > 0.01
+            })
+            .and_then(|view_box| view_box.transform(natural, box_size))
+            .unwrap_or_else(|| {
+                tiny_skia::Transform::from_scale(box_size.0 / natural.0, box_size.1 / natural.1)
+            })
+            .post_scale(
+                size.width as f32 / box_size.0,
+                size.height as f32 / box_size.1,
+            );
+        let mut pixmap = tiny_skia::Pixmap::new(
+            size.width.try_into().ok()?,
+            size.height.try_into().ok()?,
+        )?;
+        SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+        let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+            pixmap.take()
+        }));
+        SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+        drawn.ok()
     }
 
     fn inline_svg_options(&self) -> Arc<usvg::Options<'static>> {

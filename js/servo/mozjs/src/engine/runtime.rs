@@ -138,13 +138,22 @@ pub(crate) unsafe fn JS_NewContext(
         // Rust's tracing hooks run on this thread only (see `leave_to_caller`). The page stands still while these mark,
         // and with twice as many it does for little more than half as long.
         collector_threads: std::num::NonZeroUsize::new((f::Pool::threads(&*platform) / 2).clamp(1, 8)),
+        // Only a worker's thread may wait for others. That of a page has the user waiting.
+        allow_atomics_wait: !parentRuntime.is_null(),
         ..Default::default()
     };
     let isolate = Box::into_raw(Box::new(f::Isolate::new(&*platform, params)));
     // Somebody looks at a page, its workers are behind it.
     let tier = j8::cranelift::Cranelift::default();
     let tier = if parentRuntime.is_null() { tier } else { tier.behind() };
-    let executor = Box::into_raw(Box::new(Executor::default().with_wasm_tier(tier)));
+    let mut executor = Executor::default().with_wasm_tier(tier);
+    // Workers have none.
+    let host = parentRuntime.is_null().then(debug::take_host).flatten();
+    let hook: *const debug::Hook = host.map_or(ptr::null(), |host| Box::into_raw(Box::new(debug::Hook::new(host))));
+    if let Some(hook) = hook.as_ref() {
+        executor = executor.with_debugger(hook);
+    }
+    let executor = Box::into_raw(Box::new(executor));
     // Servo's allocator is sanderling-memory, on Linux, Windows and macOS.
     (*executor).held_words.set(Some(j8::platform::Held::words));
     let context = (*isolate).create_context(&intrinsics());
@@ -161,7 +170,7 @@ pub(crate) unsafe fn JS_NewContext(
         terminated: Cell::new(false),
         roots: Default::default(),
         tasks: Default::default(),
-        scripts: Default::default(),
+        scripts: std::sync::Arc::new(Scripts::new(!hook.is_null())),
         reports: Default::default(),
         options: Default::default(),
         modules: Default::default(),
@@ -170,16 +179,21 @@ pub(crate) unsafe fn JS_NewContext(
         collect_after_script: Cell::new(false),
         warning_reporter: Cell::new(None),
         destroy_principals: Cell::new(None),
+        hook,
     }));
     (*executor).module_hooks.set(j8::executor::ModuleHooks {
         import: Some(dynamic_import),
         meta: Some(module_meta),
     });
-    (*executor).interrupt_hook.set(Some(interrupted));
+    let on_interrupt = if hook.is_null() { interrupted } else { debug::interrupted_with_debugger };
+    (*executor).interrupt_hook.set(Some(on_interrupt));
     (*executor).unseen_writes.set(true);
     CURRENT.with(|c| c.set(cx));
     (*cx).realms.borrow_mut().push(RealmData::new((*cx).scope(), || (*cx).scope().context, None));
     (*cx).install_roots();
+    if let Some(hook) = hook.as_ref() {
+        hook.started((*isolate).handle());
+    }
     cx.cast()
 }
 
@@ -191,6 +205,10 @@ pub(crate) unsafe fn JS_DestroyContext(cx: *mut root::JSContext) {
     let scope = *Box::from_raw((*cx).scope.get());
     f::Isolate::close(scope);
     drop(Box::from_raw((*cx).executor));
+    if !(*cx).hook.is_null() {
+        drop(Box::from_raw((*cx).hook.cast_mut()));
+        (*cx).hook = ptr::null();
+    }
     // Finalizes every object; the realms go with their globals. `current` still answers.
     drop(Box::from_raw((*cx).isolate));
     drop(Box::from_raw((*cx).platform));

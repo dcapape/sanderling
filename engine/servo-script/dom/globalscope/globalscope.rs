@@ -61,13 +61,13 @@ use servo_base::generic_channel;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
 use servo_base::id::{
     BlobId, BroadcastChannelRouterId, MessagePortId, MessagePortRouterId, PipelineId,
-    ServiceWorkerId, ServiceWorkerRegistrationId, TEST_WEBVIEW_ID, WebViewId,
+    TEST_WEBVIEW_ID, WebViewId,
 };
 use servo_config::pref;
 use servo_constellation_traits::{
     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
     PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScriptToConstellationSender, ServiceWorkerState,
+    ScriptToConstellationSender,
 };
 use servo_url::origin::EXTENSION_SCHEME;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
@@ -115,6 +115,7 @@ use crate::dom::errorevent::ErrorEvent;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventsource::EventSource;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::exchange::ServiceWorkerObjects;
 use crate::dom::file::File;
 use crate::dom::globalscope::auto_close_worker::AutoCloseWorker;
 use crate::dom::globalscope::broadcastchannel::BroadcastChannel;
@@ -124,6 +125,7 @@ use crate::dom::globalscope::listeners::{
     MessageListener, MessagePortState,
 };
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::lockmanager::LockManager;
 use crate::dom::mediasource::MediaSource;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
@@ -131,9 +133,7 @@ use crate::dom::performance::performance::Performance;
 use crate::dom::performance::performanceentry::EntryType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
-use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
-use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
 use crate::dom::stream::writablestream::CrossRealmTransformWritable;
@@ -196,20 +196,14 @@ pub(crate) struct GlobalScope {
     /// Added for Sanderling: the media sources that have URLs, which begin with `blob:` as well.
     media_source_urls: DomRefCell<Vec<(String, Dom<MediaSource>)>>,
 
-    /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
-    registration_map: DomRefCell<
-        HashMapTracedValues<
-            ServiceWorkerRegistrationId,
-            Dom<ServiceWorkerRegistration>,
-            FxBuildHasher,
-        >,
-    >,
+    /// Added for Sanderling.
+    service_worker_objects: ServiceWorkerObjects,
 
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     indexeddb: MutNullableDom<IDBFactory>,
 
-    /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
-    worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
+    /// Added for Sanderling: <https://w3c.github.io/web-locks/#lock-managers>
+    lock_manager: MutNullableDom<LockManager>,
 
     /// Timers (milliseconds) used by the Console API.
     console_timers: DomRefCell<HashMap<TracedDOMString, Instant>>,
@@ -367,11 +361,9 @@ impl GlobalScope {
         }
         self.with_module_map(|module_map| std::mem::take(&mut *module_map.borrow_mut()));
 
-        // Dedicated and shared workers have their own font context (service workers share one),
-        // so free the WebRender font resources it created.
-        if (self.is::<DedicatedWorkerGlobalScope>() || self.is::<SharedWorkerGlobalScope>()) &&
-            let Some(webview_id) = self.webview_id()
-        {
+        // Workers have their own font context, so free the WebRender font resources it created.
+        if self.is::<WorkerGlobalScope>() {
+            let webview_id = self.script_to_constellation_chan().webview_id;
             self.font_context()
                 .remove_all_webrender_resources(webview_id.into());
         }
@@ -414,7 +406,7 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<SharedWorkerGlobalScope>() {
             return Some(worker.webview_id());
         }
-        // TODO: This should only return None for ServiceWorkerGlobalScope.
+        // Service workers are not part of a tab.
         None
     }
 
@@ -445,9 +437,9 @@ impl GlobalScope {
             blob_url_ids: Default::default(),
             media_source_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
-            registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+            service_worker_objects: Default::default(),
             indexeddb: Default::default(),
-            worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+            lock_manager: Default::default(),
             console_timers: DomRefCell::new(Default::default()),
             #[cfg(feature = "devtools")]
             devtools_chan,
@@ -543,118 +535,9 @@ impl GlobalScope {
         }
     }
 
-    /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object>
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn get_serviceworker_registration(
-        &self,
-        cx: &mut JSContext,
-        script_url: &ServoUrl,
-        scope: &ServoUrl,
-        registration_id: ServiceWorkerRegistrationId,
-        installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
-    ) -> DomRoot<ServiceWorkerRegistration> {
-        // Step 1
-        {
-            let registrations = self.registration_map.borrow_mut();
-
-            if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
-            }
-        }
-
-        // Step 2.1 -> 2.5
-        let new_registration =
-            ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
-
-        // Step 2.6
-        if let Some(worker_id) = installing_worker {
-            let worker = self.get_serviceworker(cx, script_url, scope, worker_id);
-            new_registration.set_installing(&worker);
-        }
-
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
-
-        // Step 2.9
-        self.registration_map
-            .borrow_mut()
-            .insert(registration_id, Dom::from_ref(&*new_registration));
-
-        // Step 3
-        new_registration
-    }
-
-    fn send_service_worker_state_update_done(&self, worker_id: ServiceWorkerId) {
-        let res = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(
-                worker_id,
-                self.pipeline_id(),
-            ),
-        );
-        if res.is_err() {
-            error!("Sending ServiceWorkerStateUpdateDone failed");
-        }
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
-    pub(crate) fn update_service_worker_state(
-        &self,
-        cx: &mut js::context::JSContext,
-        state: ServiceWorkerState,
-        worker_id: ServiceWorkerId,
-    ) {
-        // Step 4.1: Let objectMap be settingsObject’s service worker object map.
-        let object_map = self.worker_map.borrow();
-
-        // Step 4.3: Let workerObj be objectMap[worker].
-        let Some(worker) = object_map.get(&worker_id) else {
-            // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
-            self.send_service_worker_state_update_done(worker_id);
-            return;
-        };
-
-        // Step 4.4: Set workerObj’s state to state.
-        worker.set_state(state);
-
-        // Step 4.5: Fire an event named statechange at workerObj.
-        worker.upcast().fire_event(cx, atom!("statechange"));
-
-        self.send_service_worker_state_update_done(worker_id);
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-object>
-    pub(crate) fn get_serviceworker(
-        &self,
-        cx: &mut JSContext,
-        script_url: &ServoUrl,
-        scope: &ServoUrl,
-        worker_id: ServiceWorkerId,
-    ) -> DomRoot<ServiceWorker> {
-        // Step 1
-        {
-            let workers = self.worker_map.borrow_mut();
-
-            if let Some(worker) = workers.get(&worker_id) {
-                // Step 3
-                return DomRoot::from_ref(&**worker);
-            }
-        }
-
-        // Step 2.1
-        // TODO: step 2.2, worker state.
-        let new_worker = ServiceWorker::new(cx, self, script_url.clone(), scope.clone(), worker_id);
-
-        // Step 2.3
-        self.worker_map
-            .borrow_mut()
-            .insert(worker_id, Dom::from_ref(&*new_worker));
-
-        // Step 3
-        new_worker
+    /// Added for Sanderling.
+    pub(crate) fn service_worker_objects(&self) -> &ServiceWorkerObjects {
+        &self.service_worker_objects
     }
 
     /// Complete the transfer of a message-port.
@@ -746,6 +629,7 @@ impl GlobalScope {
     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
         self.remove_message_ports_router();
         self.remove_broadcast_channel_router();
+        self.give_locks_back();
 
         // Drop each ref to a worker explicitly now,
         // which will send a shutdown signal,
@@ -961,7 +845,8 @@ impl GlobalScope {
             &mut *self.message_port_state.borrow_mut()
         {
             let entangled_port = match message_ports.get_mut(&port_id) {
-                None => panic!("post_messageport_msg called on an unknown port."),
+                // Changed for Sanderling: a getter in the message has transferred the port meanwhile.
+                None => return,
                 Some(managed_port) => {
                     if let Some(port_impl) = managed_port.port_impl.as_mut() {
                         port_impl.entangled_port_id()
@@ -2254,7 +2139,13 @@ impl GlobalScope {
     pub(crate) fn script_to_constellation_chan(&self) -> ScriptToConstellationChan {
         ScriptToConstellationChan {
             sender: self.script_to_constellation_sender.clone(),
-            webview_id: self.webview_id().unwrap_or(TEST_WEBVIEW_ID),
+            webview_id: self
+                .webview_id()
+                .or_else(|| {
+                    self.downcast::<ServiceWorkerGlobalScope>()
+                        .map(|worker| worker.webview_for_messages())
+                })
+                .unwrap_or(TEST_WEBVIEW_ID),
             pipeline_id: self.pipeline_id(),
         }
     }
@@ -2384,6 +2275,9 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<SharedWorkerGlobalScope>() {
             return worker.image_cache();
         }
+        if let Some(worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+            return worker.image_cache();
+        }
         if let Some(worker) = self.downcast::<PaintWorkletGlobalScope>() {
             return worker.image_cache();
         }
@@ -2433,6 +2327,17 @@ impl GlobalScope {
         }
         self.downcast::<WorkerGlobalScope>()
             .and_then(|worker| worker.frame_place().cloned())
+    }
+
+    /// Added for Sanderling: whether the page, or the page of the worker, sends Global Privacy Control.
+    ///
+    /// <https://w3c.github.io/gpc/#javascript-property-to-detect-preference>
+    pub(crate) fn privacy_control(&self) -> bool {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.Document().privacy_control();
+        }
+        self.downcast::<WorkerGlobalScope>()
+            .is_some_and(WorkerGlobalScope::privacy_control)
     }
 
     /// Part of <https://fetch.spec.whatwg.org/#populate-request-from-client>
@@ -2606,15 +2511,23 @@ impl GlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#report-an-exception>
     pub(crate) fn report_an_exception(&self, cx: &mut JSContext, error: HandleValue) {
-        // Step 2. Let errorInfo be the result of extracting error information from exception.
-        let error_info = ErrorInfo::from_value(cx, error);
-
         // Step 3. Let script be a script found in an implementation-defined way, or null.
         // This should usually be the running script (most notably during run a classic script).
         // Step 4. If script is a classic script and script's muted errors is true, then set
         // errorInfo[error] to null, errorInfo[message] to "Script error.", errorInfo[filename]
         // to the empty string, errorInfo[lineno] to 0, and errorInfo[colno] to 0.
-        // Note: This is handled in 'run_a_classic_script'.
+        // Note: For what scripts throw this is handled in 'run_a_classic_script' and where
+        // the pending exception is taken.
+        if js::rust::is_scripted_caller_muted(cx) {
+            let error_info = ErrorInfo {
+                message: "Script error.".into(),
+                ..Default::default()
+            };
+            return self.report_an_error(cx, error_info, HandleValue::null());
+        }
+
+        // Step 2. Let errorInfo be the result of extracting error information from exception.
+        let error_info = ErrorInfo::from_value(cx, error);
 
         // Step 5. If omitError is true, then set errorInfo[error] to null.
         //
@@ -2934,6 +2847,17 @@ impl GlobalScope {
     }
 
     /// Potentially instantiate and return this [`GlobalScope`]'s [`IDBFactory`].
+    pub(crate) fn ensure_lock_manager(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
+        self.lock_manager.or_init(|| LockManager::new(cx, self))
+    }
+
+    /// Gives back all locks of this page or worker. Returns whether there were any.
+    pub(crate) fn give_locks_back(&self) -> bool {
+        self.lock_manager
+            .get()
+            .is_some_and(|manager| manager.give_all_back())
+    }
+
     pub(crate) fn ensure_indexeddb_factory(&self, cx: &mut JSContext) -> DomRoot<IDBFactory> {
         self.indexeddb.or_init(|| IDBFactory::new(cx, self))
     }
@@ -3230,7 +3154,7 @@ impl GlobalScope {
                 .map(|js| js.get())
                 .collect::<Vec<_>>());
 
-        let data = structuredclone::write(cx, value, Some(guard))?;
+        let data = structuredclone::write_shared(cx, self, value, Some(guard))?;
 
         structuredclone::read(cx, self, data, retval)?;
 

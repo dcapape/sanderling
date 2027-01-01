@@ -11,6 +11,7 @@ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
 
 use super::csscontainerrule::CSSContainerRule;
+use super::csscounterstylerule::CSSCounterStyleRule;
 use super::cssfontfacerule::CSSFontFaceRule;
 use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
@@ -18,14 +19,17 @@ use super::csskeyframerule::CSSKeyframeRule;
 use super::csskeyframesrule::CSSKeyframesRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::csslayerstatementrule::CSSLayerStatementRule;
+use super::cssviewtransitionrule::CSSViewTransitionRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
+use super::csspositiontryrule::CSSPositionTryRule;
 use super::csspropertyrule::CSSPropertyRule;
 use super::cssscoperule::CSSScopeRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
+use super::cssunsupportedrule::CSSUnsupportedRule;
 use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -81,13 +85,21 @@ impl CSSRule {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
+            rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
+            rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSPropertyRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
             rule as &dyn SpecificCSSRule
         } else {
             unreachable!()
@@ -129,7 +141,13 @@ impl CSSRule {
             StyleCssRule::FontFeatureValues(rule) => DomRoot::upcast(
                 CSSFontFeatureValuesRule::new(cx, window, parent_rule, parent_stylesheet, rule),
             ),
-            StyleCssRule::CounterStyle(_) => unimplemented!(),
+            StyleCssRule::CounterStyle(rule) => DomRoot::upcast(CSSCounterStyleRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
             StyleCssRule::Keyframes(s) => DomRoot::upcast(CSSKeyframesRule::new(
                 cx,
                 window,
@@ -158,7 +176,13 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::Page(_) => unreachable!(),
+            rule @ StyleCssRule::Page(_) => DomRoot::upcast(CSSUnsupportedRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
             StyleCssRule::Container(s) => DomRoot::upcast(CSSContainerRule::new(
                 cx,
                 window,
@@ -166,7 +190,13 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::Document(_) => unimplemented!(), // TODO
+            rule @ StyleCssRule::Document(_) => DomRoot::upcast(CSSUnsupportedRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
                 cx,
                 window,
@@ -181,7 +211,13 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::FontPaletteValues(_) => unimplemented!(), // TODO
+            rule @ StyleCssRule::FontPaletteValues(_) => DomRoot::upcast(CSSUnsupportedRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
             StyleCssRule::Property(s) => DomRoot::upcast(CSSPropertyRule::new(
                 cx,
                 window,
@@ -189,7 +225,13 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::Margin(_) => unimplemented!(), // TODO
+            rule @ StyleCssRule::Margin(_) => DomRoot::upcast(CSSUnsupportedRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
             StyleCssRule::Scope(s) => DomRoot::upcast(CSSScopeRule::new(
                 cx,
                 window,
@@ -197,9 +239,22 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
-            StyleCssRule::PositionTry(_) => unimplemented!(), // TODO
-            StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
+            StyleCssRule::PositionTry(s) => DomRoot::upcast(CSSPositionTryRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            rule @ (StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_)) => {
+                DomRoot::upcast(CSSUnsupportedRule::new(
+                    cx,
+                    window,
+                    parent_rule,
+                    parent_stylesheet,
+                    rule,
+                ))
+            },
             StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
                 cx,
                 window,
@@ -207,8 +262,22 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::AppearanceBase(_) => unimplemented!(), // TODO
-            StyleCssRule::ViewTransition(_) => unimplemented!(), // TODO
+            StyleCssRule::ViewTransition(rule) => DomRoot::upcast(CSSViewTransitionRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
+            rule @ StyleCssRule::AppearanceBase(_) => {
+                DomRoot::upcast(CSSUnsupportedRule::new(
+                    cx,
+                    window,
+                    parent_rule,
+                    parent_stylesheet,
+                    rule,
+                ))
+            },
         }
     }
 
@@ -260,8 +329,15 @@ impl CSSRule {
                     rule.update_rule(s.clone());
                 }
             },
-            StyleCssRule::FontFeatureValues(_) => unimplemented!(),
-            StyleCssRule::CounterStyle(_) => unimplemented!(),
+            StyleCssRule::FontFeatureValues(_) => {
+                // Sanderling: a CSSFontFeatureValuesRule has no live update path yet. Leaving the
+                // already-parsed rule in place is safe.
+            },
+            StyleCssRule::CounterStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
             StyleCssRule::Keyframes(s) => {
                 if let Some(rule) = self.downcast::<CSSKeyframesRule>() {
                     rule.update_rule(s.clone(), guard);
@@ -282,13 +358,21 @@ impl CSSRule {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::Page(_) => unreachable!(),
+            StyleCssRule::Page(_) => {
+                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
+                    rule.update_rule(style_rule.clone());
+                }
+            },
             StyleCssRule::Container(s) => {
                 if let Some(rule) = self.downcast::<CSSContainerRule>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::Document(_) => unimplemented!(), // TODO
+            StyleCssRule::Document(_) => {
+                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
+                    rule.update_rule(style_rule.clone());
+                }
+            },
             StyleCssRule::LayerBlock(s) => {
                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
                     rule.update_rule(s.clone(), guard);
@@ -299,28 +383,51 @@ impl CSSRule {
                     rule.update_rule(s.clone());
                 }
             },
-            StyleCssRule::FontPaletteValues(_) => unimplemented!(), // TODO
+            StyleCssRule::FontPaletteValues(_) => {
+                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
+                    rule.update_rule(style_rule.clone());
+                }
+            },
             StyleCssRule::Property(s) => {
                 if let Some(rule) = self.downcast::<CSSPropertyRule>() {
                     rule.update_rule(s.clone());
                 }
             },
-            StyleCssRule::Margin(_) => unimplemented!(), // TODO
+            StyleCssRule::Margin(_) => {
+                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
+                    rule.update_rule(style_rule.clone());
+                }
+            },
             StyleCssRule::Scope(s) => {
                 if let Some(rule) = self.downcast::<CSSScopeRule>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
-            StyleCssRule::PositionTry(_) => unimplemented!(), // TODO
-            StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
+            StyleCssRule::PositionTry(s) => {
+                if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_) => {
+                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
+                    rule.update_rule(style_rule.clone());
+                }
+            },
             StyleCssRule::NestedDeclarations(s) => {
                 if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::AppearanceBase(_) => unimplemented!(), // TODO
-            StyleCssRule::ViewTransition(_) => unimplemented!(), // TODO
+            StyleCssRule::ViewTransition(s) => {
+                if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
+            StyleCssRule::AppearanceBase(_) => {
+                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
+                    rule.update_rule(style_rule.clone());
+                }
+            },
         }
     }
 }

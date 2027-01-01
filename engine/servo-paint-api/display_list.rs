@@ -27,6 +27,8 @@ use webrender_api::{
     SpatialId, StickyOffsetBounds, TransformStyle,
 };
 
+use crate::scroll_bars::ScrollBar;
+
 /// A scroll type, describing whether what kind of action originated this scroll request.
 /// This is a bitflag as it is also used to track what kinds of [`ScrollType`]s scroll
 /// nodes are sensitive to.
@@ -222,6 +224,13 @@ pub struct ReferenceFrameNodeInfo {
     pub kind: ReferenceFrameKind,
 }
 
+/// Sanderling: an offset of a [`ScrollableNodeInfo`], with the adjustments that are in it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ScrollPosition {
+    pub offset: LayoutVector2D,
+    pub adjusted: f32,
+}
+
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
 /// as opposed to reference frames and sticky nodes which do not.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -245,8 +254,17 @@ pub struct ScrollableNodeInfo {
     /// lock policy at pan-start.
     pub touch_action: TouchAction,
 
+    /// Sanderling: whether scrolling along x and along y stays with this node once it is at its end
+    /// (`overscroll-behavior`), instead of going on to what is around it.
+    pub keeps_scrolling: (bool, bool),
+
     /// The current offset of this scroll node.
     pub offset: LayoutVector2D,
+
+    /// Sanderling: how far layout has moved the offset along y in all, to keep what is shown in
+    /// its place when something above it changed its size (`overflow-anchor`). The painter and
+    /// layout can know of different layouts. With this, each can read an offset of the other.
+    pub adjusted: f32,
 
     /// Whether or not the scroll offset of this node has changed and it needs it's
     /// cached transformations invalidated.
@@ -562,14 +580,28 @@ impl ScrollTree {
     pub fn scroll_node_or_ancestor_inner(
         &mut self,
         scroll_node_id: ScrollTreeNodeId,
-        scroll_location: ScrollLocation,
+        scroll_location: &mut ScrollLocation,
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
         let parent = {
             let node = &mut self.get_node_mut(scroll_node_id);
-            let result = node.scroll(scroll_location, context);
+            let result = node.scroll(*scroll_location, context);
             if result.is_some() {
                 return result;
+            }
+            // Sanderling: `overscroll-behavior`.
+            if let SpatialTreeNodeInfo::Scroll(info) = &node.info &&
+                let ScrollLocation::Delta(delta) = scroll_location
+            {
+                if info.keeps_scrolling.0 {
+                    delta.x = 0.;
+                }
+                if info.keeps_scrolling.1 {
+                    delta.y = 0.;
+                }
+                if *delta == LayoutVector2D::zero() {
+                    return None;
+                }
             }
             node.parent
         };
@@ -619,12 +651,12 @@ impl ScrollTree {
     pub fn scroll_node_or_ancestor(
         &mut self,
         external_id: ExternalScrollId,
-        scroll_location: ScrollLocation,
+        mut scroll_location: ScrollLocation,
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
         let scroll_node_id = self.node_with_external_scroll_node_id(external_id)?;
         let mut result =
-            self.scroll_node_or_ancestor_inner(scroll_node_id, scroll_location, context);
+            self.scroll_node_or_ancestor_inner(scroll_node_id, &mut scroll_location, context);
         if result.is_none() {
             // Added for Sanderling: what has a fixed position isn't below the page's own scroll node
             // in this tree. Without this, the page stood still while the mouse was over a box that
@@ -632,7 +664,7 @@ impl ScrollTree {
             result = self
                 .node_with_external_scroll_node_id(ExternalScrollId(0, external_id.1))
                 .and_then(|root| {
-                    self.scroll_node_or_ancestor_inner(root, scroll_location, context)
+                    self.scroll_node_or_ancestor_inner(root, &mut scroll_location, context)
                 });
         }
         if result.is_some() {
@@ -665,20 +697,47 @@ impl ScrollTree {
         result
     }
 
+    /// Sanderling: Makes the nodes of this new tree go on from those of the old one, with the
+    /// adjustments that the new layout asks for. This does not set their offsets yet.
+    pub fn set_adjustments(
+        &mut self,
+        old_positions: &FxHashMap<ExternalScrollId, ScrollPosition>,
+        adjustments: &[(ExternalScrollId, f32)],
+    ) {
+        for node in &mut self.nodes {
+            let SpatialTreeNodeInfo::Scroll(info) = &mut node.info else {
+                continue;
+            };
+            let adjustment = adjustments
+                .iter()
+                .find(|(id, _)| *id == info.external_id)
+                .map_or(0., |(_, adjustment)| *adjustment);
+            let before = old_positions
+                .get(&info.external_id)
+                .map_or(0., |position| position.adjusted);
+            info.adjusted = before + adjustment;
+        }
+    }
+
     /// Given a set of all scroll offsets coming from the Servo renderer, update all of the offsets
     /// for nodes that actually exist in this tree.
+    ///
+    /// Changed for Sanderling: the offsets can be from before or after another adjustment.
     ///
     /// Returns a map of all scroll offsets which were actually set.
     pub fn set_all_scroll_offsets(
         &mut self,
-        offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+        offsets: &FxHashMap<ExternalScrollId, ScrollPosition>,
     ) -> FxHashMap<ExternalScrollId, LayoutVector2D> {
         let mut result = FxHashMap::default();
         for node in self.nodes.iter_mut() {
             if let SpatialTreeNodeInfo::Scroll(ref mut scroll_info) = node.info &&
-                let Some(offset) = offsets.get(&scroll_info.external_id) &&
-                let Some(result_offset) =
-                    scroll_info.scroll_to_offset(*offset, ScrollType::Script)
+                let Some(position) = offsets.get(&scroll_info.external_id) &&
+                let Some(result_offset) = scroll_info.scroll_to_offset(
+                    position.offset +
+                        LayoutVector2D::new(0., scroll_info.adjusted - position.adjusted),
+                    ScrollType::Script,
+                )
             {
                 result.insert(scroll_info.external_id, result_offset);
             }
@@ -709,6 +768,20 @@ impl ScrollTree {
             SpatialTreeNodeInfo::Scroll(ref scroll_info) => {
                 Some((scroll_info.external_id, scroll_info.offset))
             },
+            _ => None,
+        }))
+    }
+
+    /// Sanderling: The same as [`Self::scroll_offsets`], for another tree of the same page.
+    pub fn scroll_positions(&self) -> FxHashMap<ExternalScrollId, ScrollPosition> {
+        HashMap::from_iter(self.nodes.iter().filter_map(|node| match node.info {
+            SpatialTreeNodeInfo::Scroll(ref info) => Some((
+                info.external_id,
+                ScrollPosition {
+                    offset: info.offset,
+                    adjusted: info.adjusted,
+                },
+            )),
             _ => None,
         }))
     }
@@ -1101,9 +1174,20 @@ pub struct PaintDisplayListInfo {
     /// <https://wicg.github.io/container-timing/>
     pub container_timing_candidates: Vec<ContainerTimingID>,
 
+    /// Added for Sanderling: whether the old pictures of a view transition are in it. The script waits
+    /// until they are painted before it changes the page.
+    pub has_old_transition_pictures: bool,
+
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
+
+    /// Sanderling: the scroll bars in this display list.
+    pub scroll_bars: Vec<ScrollBar>,
+
+    /// Sanderling: what a script is about to scroll, and how far. This display list only has the
+    /// parts of the page that show then.
+    pub early_scroll: Option<(ExternalScrollId, LayoutVector2D)>,
 }
 
 impl PaintDisplayListInfo {
@@ -1139,7 +1223,9 @@ impl PaintDisplayListInfo {
                 ),
                 scroll_sensitivity: viewport_scroll_sensitivity,
                 touch_action: TouchAction::Auto,
+                keeps_scrolling: (false, false),
                 offset: LayoutVector2D::zero(),
+                adjusted: 0.,
                 offset_changed: Cell::new(false),
             }),
         );
@@ -1155,10 +1241,13 @@ impl PaintDisplayListInfo {
             root_scroll_node_id,
             first_reflow,
             lcp_candidate: None,
+            early_scroll: None,
             container_timing_candidates: Vec::new(),
+            has_old_transition_pictures: false,
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
+            scroll_bars: Vec::new(),
         }
     }
 

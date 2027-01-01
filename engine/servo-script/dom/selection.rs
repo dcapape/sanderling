@@ -1531,9 +1531,10 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
         // Flush all layout before stringifying so that rendered text is up-to-date.
+        // Sanderling: stringification reads rendered text from layout boxes.
         self.document
             .window()
-            .layout_reflow(cx, QueryMsg::StyleQuery);
+            .layout_reflow(cx, QueryMsg::BoxTreeQuery);
 
         // > The stringification must return the string, which is the concatenation of the
         // > rendered text if there is a range associated with this.
@@ -1998,7 +1999,8 @@ impl<'no_gc> Iterator for VisibleSelectionTraversal<'no_gc> {
 
                     if let Some(element) = node.downcast::<Element>() &&
                         let Some(shadow_root) = element.shadow_root() &&
-                        shadow_root.is_user_agent_widget()
+                        shadow_root.is_user_agent_widget() &&
+                        !shadow_root.is_beside_children()
                     {
                         self.skip_subtree = true;
                     }

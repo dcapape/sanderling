@@ -20,17 +20,12 @@ use super::permissions::are_covered;
 use super::protocol::SCHEME;
 
 /// Manifest keys that do something Sanderling cannot do yet.
-const UNSUPPORTED_KEYS: [&str; 3] = ["devtools_page", "externally_connectable", "omnibox"];
+const UNSUPPORTED_KEYS: [&str; 2] = ["devtools_page", "omnibox"];
 
-/// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 6] = [
-    "clipboardRead",
-    "debugger",
-    "desktopCapture",
-    "history",
-    "identity",
-    "tabCapture",
-];
+/// The user can also give this one to an extension that does not have it in its manifest. As in
+/// Chrome, any page of an extension can ask to read the clipboard.
+pub(super) const CLIPBOARD_READ: &str = "clipboardRead";
+
 
 pub struct Extension {
     pub manifest_version: u32,
@@ -63,6 +58,8 @@ pub struct Extension {
     active_tab: RwLock<Option<(WebViewId, String)>>,
     /// All tabs and sites that `active_tab` has had. Scripts may still be there.
     used_in: RwLock<HashSet<(WebViewId, String)>>,
+    /// The tabs and sites where the user has clicked something of its, if it may capture tabs.
+    clicked_in: RwLock<HashSet<(WebViewId, String)>>,
     /// The page that takes the place of a new tab.
     pub new_tab: Option<String>,
     /// The parts of the extension that will not work, for the person who loads it.
@@ -73,6 +70,8 @@ pub struct Extension {
     pub(super) folder: PathBuf,
     /// Files that web pages may load.
     pub(super) accessible: Vec<AccessibleFiles>,
+    /// Websites whose own scripts may send messages to the extension.
+    pub(super) connectable: Vec<MatchPattern>,
     /// For the extension's own pages.
     pub(super) content_security_policy: String,
     /// Pages that get no API and an origin of their own, so that they can run what the
@@ -187,6 +186,8 @@ struct Manifest {
     commands: BTreeMap<String, ManifestCommand>,
     #[serde(default)]
     web_accessible_resources: Vec<Resources>,
+    #[serde(default)]
+    externally_connectable: Connectable,
     content_security_policy: Option<Policy>,
     #[serde(default)]
     sandbox: Sandbox,
@@ -207,6 +208,13 @@ struct Overrides {
 struct Sandbox {
     #[serde(default)]
     pages: Vec<String>,
+}
+
+/// Messages between extensions, which `ids` is for, do not exist yet.
+#[derive(Default, Deserialize)]
+struct Connectable {
+    #[serde(default)]
+    matches: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -349,18 +357,17 @@ struct Placeholder {
 }
 
 impl Extension {
+    /// Is not the same after an update: every version that is installed has a folder of its own.
+    pub(super) fn source(&self) -> Vec<u8> {
+        let manifest = std::fs::read(self.folder.join("manifest.json")).unwrap_or_default();
+        [self.folder.as_os_str().as_encoded_bytes(), b"\0", &manifest].concat()
+    }
+
     /// What it needs that Sanderling does not have yet, in words for the user.
     pub fn missing_parts(&self) -> String {
         let parts = self.unsupported.iter().map(|name| match name.as_str() {
-            "clipboardRead" => "reading what you copy",
-            "debugger" => "controlling pages as a developer tool",
-            "desktopCapture" => "recording the screen",
             "devtools_page" => "developer tools",
-            "externally_connectable" => "messages from websites",
-            "history" => "your browsing history",
-            "identity" => "signing in through the browser",
             "omnibox" => "words of its own in the address bar",
-            "tabCapture" => "recording a tab",
             other => other,
         });
         parts.collect::<Vec<_>>().join(", ")
@@ -369,6 +376,36 @@ impl Extension {
     pub fn has_permission(&self, name: &str) -> bool {
         let has = |names: &[String]| names.iter().any(|permission| permission == name);
         has(&self.permissions) || has(&self.granted().access.permissions)
+    }
+
+    /// Whether it has the permission that a function or event of `chrome` needs now. The user or the
+    /// extension itself can take one back at any time.
+    ///
+    /// `api` is its name without `chrome.`, and may have more after it. Those that need none, or
+    /// not always the same, are for everyone here.
+    pub(super) fn may_call(&self, api: &str) -> bool {
+        if api.starts_with("system.display.") {
+            return self.has_permission("system.display");
+        }
+        let (namespace, name) = api.split_once('.').unwrap_or((api, ""));
+        match namespace {
+            "alarms" | "bookmarks" | "browsingData" | "contextMenus" | "cookies"
+            | "debugger" | "desktopCapture" | "downloads"
+            | "fontSettings" | "history" | "identity" | "idle" | "management" | "notifications"
+            | "offscreen" | "proxy" | "search" | "sidePanel" | "tabCapture" | "tabGroups" | "topSites" | "userScripts"
+            | "webNavigation" | "webRequest" => self.has_permission(namespace),
+            "declarativeNetRequest" => {
+                self.has_permission(namespace)
+                    || self.has_permission("declarativeNetRequestWithHostAccess")
+            }
+            // Older ones have these as functions of `chrome.tabs`, which need no permission.
+            "scripting" if self.manifest_version == 2 => {
+                matches!(name, "executeScript" | "insertCSS" | "removeCSS")
+                    || self.has_permission(namespace)
+            }
+            "scripting" => self.has_permission(namespace),
+            _ => true,
+        }
     }
 
     /// Whether it has the permission, or can get it.
@@ -389,7 +426,7 @@ impl Extension {
         // A new version may have it in the manifest, or not ask for it any more.
         access
             .permissions
-            .retain(|name| self.optional.permissions.contains(name));
+            .retain(|name| self.optional.permissions.contains(name) || name == CLIPBOARD_READ);
         access
             .origins
             .retain(|origin| are_covered(origin, &self.optional.origins));
@@ -452,13 +489,27 @@ impl Extension {
         }
     }
 
+    /// Whether it may have the sound of this tab while this page is open there.
+    pub(super) fn may_capture(&self, tab: WebViewId, url: &Url) -> bool {
+        let clicked = (self.clicked_in.read()).unwrap_or_else(PoisonError::into_inner);
+        self.has_permission("tabCapture")
+            && clicked.contains(&(tab, url.origin().ascii_serialization()))
+    }
+
     /// The user has clicked something of the extension's while this page was open.
     pub(super) fn used_on(&self, tab: &WebView) {
-        if self.has_permission("activeTab")
-            && let Some(url) = tab.url()
-            && matches!(url.scheme(), "http" | "https")
-        {
-            let site = url.origin().ascii_serialization();
+        let url = tab.url();
+        let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
+            return;
+        };
+        let site = url.origin().ascii_serialization();
+        if self.has_permission("tabCapture") {
+            let mut clicked = (self.clicked_in.write()).unwrap_or_else(PoisonError::into_inner);
+            // Until the tab goes to another site.
+            clicked.retain(|(id, _)| *id != tab.id());
+            clicked.insert((tab.id(), site.clone()));
+        }
+        if self.has_permission("activeTab") {
             let mut active = self
                 .active_tab
                 .write()
@@ -533,11 +584,6 @@ impl Extension {
         let unsupported = UNSUPPORTED_KEYS
             .into_iter()
             .filter(|key| json.get(key).is_some())
-            .chain(
-                UNSUPPORTED_PERMISSIONS
-                    .into_iter()
-                    .filter(|name| permissions.iter().any(|permission| permission == name)),
-            )
             .map(str::to_owned)
             .collect();
         let commands = manifest
@@ -554,6 +600,11 @@ impl Extension {
             .into_iter()
             .map(Resources::load)
             .collect::<Result<_, _>>()?;
+        // One that is not valid does not keep the others, or the extension, from working.
+        let connectable = (manifest.externally_connectable.matches.iter())
+            .filter_map(|pattern| parse_patterns(std::slice::from_ref(pattern)).ok())
+            .flatten()
+            .collect();
         let action = manifest
             .action
             .or(manifest.browser_action)
@@ -581,6 +632,7 @@ impl Extension {
             icon,
             title,
             rule_files: manifest.declarative_net_request.rule_resources,
+            connectable,
             name: json["name"].as_str().unwrap_or(&manifest.name).to_owned(),
             content_scripts,
             background: manifest
@@ -603,6 +655,7 @@ impl Extension {
             optional,
             granted: RwLock::default(),
             active_tab: RwLock::default(),
+            clicked_in: RwLock::default(),
             used_in: RwLock::default(),
             new_tab: manifest
                 .chrome_url_overrides
@@ -658,10 +711,13 @@ impl ManifestBackground {
             Some("module") => " type=\"module\"",
             _ => "",
         };
-        let scripts: String = self
-            .scripts
+        // Next to a service worker, the scripts are for Firefox. Chrome leaves them out too.
+        let scripts = match &self.service_worker {
+            Some(worker) => std::slice::from_ref(worker),
+            None => &self.scripts,
+        };
+        let scripts: String = scripts
             .iter()
-            .chain(&self.service_worker)
             .map(|script| {
                 let script = script
                     .trim_start_matches('/')
@@ -793,11 +849,11 @@ pub(super) fn best_icon(icons: &Value) -> Option<String> {
 pub(super) fn parse_patterns(patterns: &[String]) -> Result<Vec<MatchPattern>, Box<dyn Error>> {
     patterns
         .iter()
-        // Chrome skips patterns for schemes that it does not know, such as ftp.
+        // Chrome skips patterns for schemes that it does not know, such as ftp and urn.
         // An extension's pages are not for other extensions, and `chrome://favicon/` is for
         // pictures alone, see `permissions::ICONS`.
         .filter(|pattern| {
-            !["ftp://", "chrome-extension://", "chrome://"]
+            !["ftp://", "chrome-extension://", "chrome://", "urn:"]
                 .iter()
                 .any(|scheme| pattern.starts_with(scheme))
         })

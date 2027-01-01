@@ -293,7 +293,8 @@ fn rich_text_can_be_edited() {
     // A click in a box that was scrolled.
     browser.evaluate("paragraphs.style.cssText += '; min-height: 0; height: 30px; overflow: auto'");
     browser.evaluate("paragraphs.scrollTop = 24");
-    browser.click(310., 32.);
+    // Beside the scroll bar, which is at the right.
+    browser.click(290., 32.);
     assert_eq!(browser.evaluate("selected()"), "four蚊:5 four蚊:5");
 
     // An editor that prevents all changes and makes them itself.
@@ -302,4 +303,15 @@ fn rich_text_can_be_edited() {
     browser.type_text("y");
     assert_eq!(html("own"), "<p>XY</p>");
     assert!(browser.caret(25, 162, 24).is_some());
+
+    // Enter where there is nothing yet, and lines end as in the text.
+    browser.evaluate(
+        "document.body.insertAdjacentHTML('beforeend',
+            '<div><span id=line contenteditable style=\"white-space: pre-wrap\"></span></div>'),
+        line.focus()",
+    );
+    browser.press(NamedKey::Enter);
+    browser.type_text("a");
+    let line = browser.evaluate("JSON.stringify(line.textContent)");
+    assert!(line.starts_with(r#""\na"#), "{line}");
 }

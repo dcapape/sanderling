@@ -21,6 +21,9 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Sanderling: see there.
+pub use ipc_channel::ipc::SystemHandle;
+
 mod callback;
 pub use callback::GenericCallback;
 mod lazy_callback;
@@ -430,6 +433,12 @@ where
 {
     Ipc(ipc_channel::ipc::IpcReceiver<T>),
     Crossbeam(RoutedReceiver<T>),
+}
+
+/// Sanderling: whether the browser ends, which closes all routed channels. Then a closed one says
+/// nothing about the process on the other side.
+pub fn is_ending() -> bool {
+    ROUTER.is_shut_down()
 }
 
 impl<T> GenericReceiver<T>

@@ -15,7 +15,7 @@ concurrency:
 permissions: {}
 
 env:
-  VERSION: 0.1.0-preview.22-mios.1
+  VERSION: 0.1.0-preview.30-mios.1
 
 jobs:
   # This runs the code of others, so it may not publish.
@@ -123,8 +123,7 @@ jobs:
           cat > notes.md <<END
           [Sanderling $official](https://github.com/sanderlingbrowser/sanderling/releases/tag/v$official) with changes for [mi-os](https://github.com/dcapape/windrost), a hobby operating system. **This is not an official build**: its authors neither make nor review it. Get the official one from [sanderlingbrowser/sanderling](https://github.com/sanderlingbrowser/sanderling/releases).
 
-          - It remembers the size of the window.
-          - On mi-os, which has no app containers yet, pages run without the sandbox. On Windows they run in it.
+          - On versions of mi-os that cannot hold the sandbox, pages run without it, and the settings say so. On Windows they run in it.
           - It does not count its users and does not update itself.
           END
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Sanderling $official for mi-os" \

@@ -29,16 +29,19 @@ use futures::{Future, Stream};
 use futures_util::StreamExt;
 use headers::{ContentLength, HeaderMapExt};
 use http_body_util::BodyExt;
-use hyper::Response;
 use hyper::body::Body;
-use hyper::header::{CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING};
+use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
+use hyper::{Response, Version};
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tokio_util::io::StreamReader;
 
+use crate::apart::Arriving;
 use crate::connector::BoxedBody;
+use crate::inspector::Meter;
 use crate::zstd::ZstdDecoder;
 
-pub const DECODER_BUFFER_SIZE: usize = 8192;
+// Sanderling: 64 KiB buffer reduces chunk allocations when decoding large compressed bundles.
+pub const DECODER_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Marker wrapper for errors that originate from the network body stream
 #[derive(Debug)]
@@ -107,6 +110,8 @@ enum Inner {
     Zstd(FramedRead<ZstdDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
     /// A decoder that doesn't have a value yet.
     Pending(Pending),
+    /// Sanderling: another process has decoded it, if it had to. With whether it had to.
+    Apart(Arriving, bool),
 }
 
 /// A future attempt to poll the response body for EOF so we know whether to use gzip or not.
@@ -130,9 +135,11 @@ impl Decoder {
         body: BoxedBody,
         is_secure_scheme: bool,
         content_length: Option<ContentLength>,
+        ends_with_connection: bool,
+        meter: Option<Meter>,
     ) -> Decoder {
         Decoder {
-            inner: Inner::PlainText(BodyStream::new(body, is_secure_scheme, content_length)),
+            inner: Inner::PlainText(BodyStream::new(body, is_secure_scheme, content_length, ends_with_connection, meter)),
         }
     }
 
@@ -145,10 +152,12 @@ impl Decoder {
         type_: DecoderType,
         is_secure_scheme: bool,
         content_length: Option<ContentLength>,
+        ends_with_connection: bool,
+        meter: Option<Meter>,
     ) -> Decoder {
         Decoder {
             inner: Inner::Pending(Pending {
-                body: BodyStream::new(body, is_secure_scheme, content_length).peekable(),
+                body: BodyStream::new(body, is_secure_scheme, content_length, ends_with_connection, meter).peekable(),
                 type_,
             }),
         }
@@ -156,7 +165,11 @@ impl Decoder {
 
     /// Returns true if the content is encoded
     pub fn is_encoded(&self) -> bool {
-        !matches!(self.inner, Inner::PlainText(_))
+        !matches!(self.inner, Inner::PlainText(_) | Inner::Apart(_, false))
+    }
+
+    pub(crate) fn from_apart(body: Arriving, was_encoded: bool) -> Self {
+        Self { inner: Inner::Apart(body, was_encoded) }
     }
 
     /// Constructs a Decoder from a hyper response.
@@ -187,11 +200,20 @@ impl Decoder {
             })
         });
         let content_length = response.headers().typed_get::<ContentLength>();
+        // Sanderling: for the developer tools.
+        let meter = response.extensions().get::<Meter>().cloned();
+        let ends_with_connection = response.version() < Version::HTTP_2 &&
+            !response.headers().contains_key(CONTENT_LENGTH) &&
+            !response.headers().contains_key(TRANSFER_ENCODING);
         match decoder {
             Some(type_) => {
-                response.map(|r| Decoder::pending(r, type_, is_secure_scheme, content_length))
+                response.map(|r| {
+                    Decoder::pending(r, type_, is_secure_scheme, content_length, ends_with_connection, meter)
+                })
             },
-            None => response.map(|r| Decoder::plain_text(r, is_secure_scheme, content_length)),
+            None => response.map(|r| {
+                Decoder::plain_text(r, is_secure_scheme, content_length, ends_with_connection, meter)
+            }),
         }
     }
 }
@@ -211,6 +233,7 @@ impl Stream for Decoder {
                 Err(e) => Poll::Ready(Some(Err(e))),
             },
             Inner::PlainText(ref mut body) => Pin::new(body).poll_next(cx),
+            Inner::Apart(ref mut body, _) => Pin::new(body).poll_next(cx),
             Inner::Gzip(ref mut decoder) => {
                 match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
                     Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
@@ -313,7 +336,11 @@ struct BodyStream {
     body: BoxedBody,
     is_secure_scheme: bool,
     content_length: Option<ContentLength>,
+    /// Sanderling: whether the end of the connection is what ends the body, because the server did not say
+    /// how long it is. Many such servers do not say goodbye either, which other browsers put up with.
+    ends_with_connection: bool,
     total_read: u64,
+    meter: Option<Meter>,
 }
 
 impl BodyStream {
@@ -324,16 +351,26 @@ impl BodyStream {
                 .boxed(),
             is_secure_scheme: false,
             content_length: None,
+            ends_with_connection: false,
             total_read: 0,
+            meter: None,
         }
     }
 
-    fn new(body: BoxedBody, is_secure_scheme: bool, content_length: Option<ContentLength>) -> Self {
+    fn new(
+        body: BoxedBody,
+        is_secure_scheme: bool,
+        content_length: Option<ContentLength>,
+        ends_with_connection: bool,
+        meter: Option<Meter>,
+    ) -> Self {
         BodyStream {
             body,
             is_secure_scheme,
             content_length,
+            ends_with_connection,
             total_read: 0,
+            meter,
         }
     }
 }
@@ -348,6 +385,9 @@ impl Stream for BodyStream {
                     return Poll::Ready(None);
                 };
                 self.total_read += bytes.len() as u64;
+                if let Some(meter) = &self.meter {
+                    meter.add(bytes.len());
+                }
                 Poll::Ready(Some(Ok(bytes)))
             },
             Some(Err(err)) => {
@@ -358,7 +398,7 @@ impl Stream for BodyStream {
                 // The error can be safely ignored if we known that all content was received or is explicitly
                 // set in preferences.
                 let all_content_read = self.content_length.is_some_and(|c| c.0 == self.total_read);
-                if self.is_secure_scheme && all_content_read {
+                if self.is_secure_scheme && (all_content_read || self.ends_with_connection) {
                     let source = err.source();
                     let is_unexpected_eof = source
                         .and_then(|e| e.downcast_ref::<io::Error>())

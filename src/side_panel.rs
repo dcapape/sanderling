@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use euclid::{Point2D, Rect as Area, Scale, Size2D};
 use sanderling::extensions::{self, Extensions, PanelId, SCHEME};
+use servo::accesskit::TreeUpdate;
 use servo::{
     ConsoleLogLevel, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
-    EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest,
+    EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest, OutsideLink,
     OffscreenRenderingContext, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
     UserContentManager, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WindowRenderingContext, WorldDocumentId, WorldMessage,
@@ -19,10 +20,11 @@ use vello_cpu::Pixmap;
 use vello_cpu::kurbo::{Point, Rect};
 use winit::dpi::PhysicalSize;
 
+use crate::browser::accessible;
 use crate::canvas::Canvas;
 use crate::on_screen;
 use crate::strip::{CROSS, colors, draw_icon, draw_lines, mix, rounded, scaled};
-use crate::tabs::Tabs;
+use crate::tabs::{AppLink, Tabs};
 use crate::text::Fonts;
 use crate::window::Window;
 
@@ -176,6 +178,10 @@ struct State {
 }
 
 impl WebViewDelegate for State {
+    fn notify_accessibility_tree_update(&self, webview: WebView, update: TreeUpdate) {
+        accessible::pages::note(&webview, update);
+    }
+
     fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> {
         on_screen::geometry(&self.window)
     }
@@ -213,9 +219,24 @@ impl WebViewDelegate for State {
         if matches!(url.scheme(), "http" | "https")
             && let Some(tabs) = self.tabs.upgrade()
         {
-            tabs.open(Some(url.clone()), true);
+            tabs.open_new(Some(url.clone()), true);
         }
         request.deny();
+    }
+
+    fn request_outside_link(&self, _: WebView, link: OutsideLink) {
+        // The question comes over the tab beside it.
+        if let Some(tabs) = self.tabs.upgrade()
+            && !link.is_in_frame
+        {
+            tabs.app_links.borrow_mut().push(AppLink {
+                page: tabs.page().map(|page| page.id()),
+                url: link.url.into_url(),
+                from: Url::parse(&link.from.ascii_serialization()).ok(),
+                is_from_user: false,
+            });
+        }
+        self.window.request_redraw();
     }
 
     fn request_create_new(&self, _: WebView, request: CreateNewWebViewRequest) {
@@ -347,6 +368,10 @@ impl SidePanel {
 
     pub fn page_id(&self) -> Option<WebViewId> {
         Some(self.page()?.webview.id())
+    }
+
+    pub fn webview(&self) -> Option<WebView> {
+        Some(self.page()?.webview.clone())
     }
 
     pub fn is_focused(&self) -> bool {

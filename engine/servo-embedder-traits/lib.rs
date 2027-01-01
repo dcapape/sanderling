@@ -9,6 +9,10 @@
 //! is probably a better fit for the `servo_constellation_traits` crate.
 
 pub mod blocking_wheel;
+pub mod capture;
+pub mod debugging;
+pub mod extension_clipboard;
+pub mod frame_features;
 pub mod opacities;
 pub mod page_errors;
 pub mod page_filter;
@@ -27,6 +31,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{Debug, Display, Error, Formatter};
 use std::hash::Hash;
+use std::time::Duration;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -42,7 +47,7 @@ use pixels::SharedRasterImage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
-    GenericCallback, GenericSender, GenericSharedMemory, SendResult,
+    GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendResult,
 };
 use servo_base::id::{PipelineId, WebViewId};
 use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentIntSize};
@@ -495,6 +500,14 @@ pub struct WorldDocumentId(pub PipelineId);
 /// Set it before the first page.
 pub static IS_AUTOMATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Sanderling: whether the user has switched off animations in the system, for the media query
+/// `prefers-reduced-motion`. Pages see it as it was when their process was started.
+pub static REDUCES_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Sanderling: whether that program is an AI agent, which does not wait for short animations. Tests
+/// of web sites see them as people do.
+pub static SKIPS_ANIMATIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Added for Sanderling: why the process of a page could not be locked into the sandbox, if the last
 /// one that was started could not. It got no page then.
 pub static NO_SANDBOX: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -528,6 +541,56 @@ pub enum ClipboardFiles {
     Picture(Vec<u8>),
     /// Files that the user has copied. A [`FilePickerRequest`] with `is_paste` gets them.
     Files,
+}
+
+/// Sanderling: What a page puts into the system clipboard with `navigator.clipboard.write()`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ClipboardContents {
+    pub text: Option<String>,
+    /// Without scripts and the like, see `clean_html.rs` in script.
+    pub html: Option<String>,
+    pub picture: Option<ClipboardPicture>,
+}
+
+/// Sanderling: A picture for the system clipboard. The process of the page has decoded it, so no
+/// other program gets to see the file that the page had.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClipboardPicture {
+    pub width: u32,
+    pub height: u32,
+    /// Red, green, blue and alpha, not multiplied.
+    pub pixels: GenericSharedMemory,
+}
+
+impl ClipboardContents {
+    /// How many bytes the text and the HTML may have together.
+    pub const MOST_TEXT: usize = 64 << 20;
+    /// How many pixels a picture may have. This is a bit more than a screen of 7680 by 4320.
+    pub const MOST_PIXELS: u64 = 36_000_000;
+    /// How long after the start of a write its contents may arrive.
+    pub const TIME: Duration = Duration::from_secs(30);
+
+    /// Whether this is something, not too much, and right in itself.
+    pub fn is_fine(&self) -> bool {
+        let length = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+        let has_any = self.text.is_some() || self.html.is_some() || self.picture.is_some();
+        has_any &&
+            length(&self.text).saturating_add(length(&self.html)) <= Self::MOST_TEXT &&
+            self.picture.as_ref().is_none_or(|picture| {
+                let pixels = u64::from(picture.width) * u64::from(picture.height);
+                (1..=Self::MOST_PIXELS).contains(&pixels) &&
+                    picture.pixels.len() as u64 == pixels * 4
+            })
+    }
+}
+
+/// Sanderling: What came of [`EmbedderMsg::SetClipboard`].
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ClipboardWriteResult {
+    Written,
+    /// The picture is none, or too large.
+    BadPicture,
+    Failed,
 }
 
 /// Messages towards the embedder.
@@ -566,6 +629,22 @@ pub enum EmbedderMsg {
     GetClipboardFiles(WebViewId, GenericCallback<ClipboardFiles>),
     /// Sets system clipboard contents
     SetClipboardText(WebViewId, String),
+    /// Sanderling: A page begins to write to the clipboard, but what it writes may still take a
+    /// while. This allows one [`EmbedderMsg::SetClipboard`] later, if the page may write now.
+    BeginClipboardWrite(WebViewId),
+    /// Sanderling: What the page writes to the clipboard.
+    SetClipboard(
+        WebViewId,
+        ClipboardContents,
+        GenericCallback<ClipboardWriteResult>,
+    ),
+    /// Sanderling: What the extension with this id may do with the clipboard now, in this webview.
+    /// Its pages ask.
+    GetClipboardAccess(
+        WebViewId,
+        String,
+        GenericSender<extension_clipboard::ClipboardAccess>,
+    ),
     /// Sanderling: a page wants to make or use a passkey. `ImmutableOrigin` is that of the page.
     Passkey(
         WebViewId,
@@ -577,6 +656,41 @@ pub enum EmbedderMsg {
     CancelPasskey(WebViewId),
     /// Sanderling: whether this computer can keep passkeys itself, as with Windows Hello.
     HasOwnPasskeyDevice(WebViewId, GenericCallback<bool>),
+    /// Sanderling: a page wants to use a camera, a microphone or a screen. `ImmutableOrigin` is
+    /// that of the page. The answer may take as long as the user does.
+    Capture(
+        WebViewId,
+        ImmutableOrigin,
+        Box<capture::CaptureWish>,
+        GenericCallback<Result<Vec<capture::CapturedTrack>, capture::CaptureError>>,
+    ),
+    /// Sanderling: what `enumerateDevices()` tells a page of this origin.
+    CaptureDevices(
+        WebViewId,
+        ImmutableOrigin,
+        GenericCallback<Vec<capture::CaptureDevice>>,
+    ),
+    /// Sanderling: calls back whenever a device is plugged in or out, until that fails.
+    WatchCaptureDevices(WebViewId, ImmutableOrigin, GenericCallback<()>),
+    /// Sanderling: whether a page of this origin may use such a device: `None` if the user will
+    /// be asked.
+    CapturePermission(
+        WebViewId,
+        ImmutableOrigin,
+        capture::CaptureKind,
+        GenericSender<Option<bool>>,
+    ),
+    /// Sanderling: a page asked for a key system and was refused, or, with `true`, it has a film that
+    /// cannot be played without one. Each comes once for a page.
+    ProtectedMedia(WebViewId, bool),
+    /// Sanderling: a page of this origin wants to make calls (WebRTC). The browser process has the
+    /// sockets for that. It closes them when the page closes its end.
+    OpenCalls(
+        WebViewId,
+        ImmutableOrigin,
+        GenericReceiver<sanderling_calls::relay::ToRelay>,
+        GenericCallback<sanderling_calls::relay::FromRelay>,
+    ),
     /// Sanderling: a page has called `window.print()`.
     Print(WebViewId),
     /// Changes the cursor.
@@ -1040,6 +1154,9 @@ pub struct PaintHitTestResult {
 
     /// The [`ExternalScrollId`] of the scroll tree node associated with this hit test item.
     pub external_scroll_id: ExternalScrollId,
+
+    /// Sanderling: if this is a scroll bar of the page, its number, counted from 1.
+    pub scroll_bar: u16,
 }
 
 /// For a given pipeline, whether any animations are currently running

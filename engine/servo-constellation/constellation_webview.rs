@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
@@ -21,7 +21,7 @@ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{ScreenshotReadinessResponse, SessionHistoryTraversalRequest};
 
 use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterator};
-use crate::constellation::BrowsingContextGroup;
+use crate::constellation::{BrowsingContextGroup, BrowsingContextGroupRef};
 use crate::pipeline::Pipeline;
 use crate::screenshot_readiness_request::{ScreenshotReadinessRequest, ScreenshotRequestState};
 use crate::session_history::{JointSessionHistory, SessionHistoryChange};
@@ -108,6 +108,9 @@ pub(crate) struct ConstellationWebView {
     /// and [`crate::Constellation::set_frame_tree_for_webview()`].
     pub accessibility_active: bool,
 
+    /// Sanderling: the pages in frames that were told to describe themselves too.
+    pub accessible_frames: HashSet<PipelineId>,
+
     /// Pending screenshot readiness requests. These are collected until the screenshot is
     /// ready to take place, at which point the Constellation informs the renderer that it
     /// can start the process of taking the screenshot.
@@ -140,8 +143,14 @@ impl ConstellationWebView {
             hidden: false,
             has_system_focus: true,
             accessibility_active: false,
+            accessible_frames: Default::default(),
             screenshot_readiness_requests: Default::default(),
         }
+    }
+
+    /// Sanderling: that of the page it shows, or shall show first.
+    pub(crate) fn set_browsing_context_group(&mut self, group: BrowsingContextGroupRef) {
+        self.browsing_context_group = group;
     }
 
     pub(crate) fn browsing_context_group(&self) -> Rc<RefCell<BrowsingContextGroup>> {
@@ -160,6 +169,11 @@ impl ConstellationWebView {
     }
 
     /// Whether or not the [`ConstellationWebView`] is hidden.
+    /// Added for Sanderling: whether the user has this webview before them.
+    pub(crate) fn is_in_front(&self) -> bool {
+        self.has_system_focus
+    }
+
     pub(crate) fn hidden(&self) -> bool {
         self.hidden
     }
@@ -188,7 +202,7 @@ impl ConstellationWebView {
         old_has_system_focus != self.has_system_focus
     }
 
-    fn target_pipeline_id_for_input_event(
+    pub(crate) fn target_pipeline_id_for_input_event(
         &self,
         event: &ConstellationInputEvent,
         browsing_contexts: &FxHashMap<BrowsingContextId, BrowsingContext>,

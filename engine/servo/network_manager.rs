@@ -73,7 +73,7 @@ impl Downloader {
     fn request(url: Url) -> RequestBuilder {
         let url = ServoUrl::from_url(url);
         let origin = url.origin();
-        RequestBuilder::new(
+        let mut request = RequestBuilder::new(
             None,
             UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
             Referrer::NoReferrer,
@@ -86,7 +86,9 @@ impl Downloader {
         .headers(HeaderMap::from_iter([
             (header::USER_AGENT, HeaderValue::from_static("Sanderling")),
             (header::ACCEPT_LANGUAGE, HeaderValue::from_static("en")),
-        ]))
+        ]));
+        request.is_browsers_own = true;
+        request
     }
 
     fn fetch(&self, request: RequestBuilder, limit: usize) -> Option<Vec<u8>> {
@@ -334,6 +336,8 @@ impl NetworkManager {
     pub fn clear_cache(&self) {
         self.public_resource_threads.clear_cache();
         self.private_resource_threads.clear_cache();
+        // Sanderling: compiled scripts are copies of files too.
+        servo_constellation::forget_machine_code();
     }
 
     /// Set the network online state. This controls the value of [`navigator.onLine`]

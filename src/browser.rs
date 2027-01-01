@@ -1,18 +1,25 @@
 //! The window: it passes what the user does to the pages, the strip and the extensions, and puts
 //! together what they draw.
 
+pub mod accessible;
 mod ad_blocking;
 mod address_clicks;
 mod address_menu;
+mod app_links;
 mod bookmark_bar;
+mod capture;
 mod extension_installs;
 mod extension_moves;
 mod extension_panels;
+mod extension_store;
+mod capturing;
 mod counting;
 pub(crate) mod devtools;
 mod dropping;
 mod finding;
 mod importing;
+mod interface_tree;
+mod keyboard;
 mod main_menu;
 mod moving_tabs;
 mod passkeys;
@@ -35,10 +42,10 @@ mod windows;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,7 +56,7 @@ use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::{self, Folders};
 use sanderling::downloads::{self, Downloads, State};
 use sanderling::extensions::{
-    Candidate, Extension, Extensions, Icon, PROXY_FILE, Shortcut,
+    Candidate, Extension, Extensions, Icon, PROXY_FILE, PastQuery, Shortcut, Updater, Visited,
 };
 use sanderling::measure::Measurement;
 use sanderling::memory;
@@ -79,6 +86,8 @@ use self::address_clicks::AddressClick;
 use self::bookmark_bar::{Choice, Drag};
 use self::dropping::Dropping;
 use self::extension_installs::Card;
+use self::extension_store::store_getter;
+use self::keyboard::Spot;
 use self::main_menu::{frame_theme, show_appearance};
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
@@ -86,8 +95,11 @@ use self::saving::{From as SavedFrom, Saving};
 use self::tab_menu::TabDrag;
 use self::updating::OpenTabs;
 use self::window_frame::FramePress;
+pub use self::windows::Windows;
 use self::windows::{Changes, Shared, Start, Wish as WindowWish};
+use accessible::Accessible;
 use crate::address;
+use crate::ahead::Ahead;
 use crate::appearance::SystemTheme;
 use crate::bookmarks::{Bookmarks, Place};
 use crate::download_list::{DownloadList, Wish};
@@ -98,15 +110,19 @@ use crate::frame::{self, Frame};
 use crate::full_screen_note::FullScreenNote;
 use crate::history::History;
 use crate::import::{self, sign_ins};
+use crate::capture_dialog::CaptureDialog;
 use crate::import_dialog::{self, ImportDialog};
 use crate::keys;
 #[cfg(target_os = "macos")]
 use crate::mac;
 use crate::menu::Menu;
 use crate::no_sandbox;
+use crate::sealing;
 use crate::notice::Notice;
 use crate::notices::Notices;
 use crate::on_screen;
+use crate::capture_sign::CaptureSign;
+use crate::page_control::Control;
 use crate::overlay::{Outcome, Overlay, Room};
 use crate::page_note::{self, PageNote};
 use crate::picture;
@@ -114,7 +130,7 @@ use crate::popup::Popup;
 use crate::private::{self, PrivateWindows};
 use crate::running;
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{OnDisk, Settings};
 use crate::settings_page::{self as page, SettingsPage};
 use crate::side::Side;
 use crate::side_panel::{Part, SidePanel};
@@ -131,18 +147,22 @@ use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
-use crate::window::{Window, first_size};
+use crate::window::{Window, first_size, is_small};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
 
 /// The file with what pages have downloaded. Give it another name when Servo's `CachedResource`
 /// changes, because Servo cannot tell.
-const DISK_CACHE: &str = "cache-0.9.0-2.redb";
+const DISK_CACHE: &str = "cache-0.9.0-3.redb";
 
 /// Those of earlier versions, which nothing reads any more. The first ones could have pages from
-/// the local network in them.
-const EARLIER_DISK_CACHES: [&str; 2] = ["cache-0.9.0.sqlite3", "cache-0.9.0-2.sqlite3"];
+/// the local network in them, and the last one files that had been cut off.
+const EARLIER_DISK_CACHES: [&str; 3] = [
+    "cache-0.9.0.sqlite3",
+    "cache-0.9.0-2.sqlite3",
+    "cache-0.9.0-2.redb",
+];
 
 /// How much of what pages have downloaded is kept for the next time, in bytes.
 const DISK_CACHE_SIZE: u64 = 256 * 1024 * 1024;
@@ -165,9 +185,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const TOO_SOON: Duration = Duration::from_millis(300);
 
 /// The steps of the page zoom, in percent. The same as in Chrome.
-const ZOOM_STEPS: [f32; 16] = [
+const ZOOM_STEPS: [f32; 17] = [
     25.0, 33.0, 50.0, 67.0, 75.0, 80.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0, 250.0,
-    300.0, 400.0,
+    300.0, 400.0, 500.0,
 ];
 
 /// The name of `packaging/linux/sanderling.desktop`.
@@ -212,13 +232,21 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     // Those with options of their own are for trying something, and do not share.
     let only = if options.is_plain() {
         match running::become_only(&data_folder()?, options.url.as_ref())? {
-            Some(only) => Some(only),
+            Some(only) => {
+                if let Some(program) = updates::begin() {
+                    // The other version would hand everything to this one otherwise.
+                    drop(only);
+                    return updates::run_instead(&program);
+                }
+                Some(only)
+            }
             None => {
                 updates::was_no_try();
                 return Ok(());
             }
         }
     } else {
+        updates::hold_place();
         None
     };
     #[cfg(unix)]
@@ -268,6 +296,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         options,
         shared: None,
         windows: Vec::new(),
+        front: None,
+        is_front_due: false,
         failure: None,
         only,
     };
@@ -281,6 +311,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
             {
                 // The windows are gone, and the lock is free for the next one.
                 drop(app);
+                updates::starts_again();
                 crate::drawing::start_without_driver(error.as_ref());
             }
             Err(error)
@@ -327,6 +358,8 @@ enum Pressed {
 }
 
 struct Browser {
+    /// Before the window goes.
+    accessible: Accessible,
     // Dropped in this order: the pages, then the engine, then what they draw on.
     printing: Option<Printing>,
     popup: Option<Popup>,
@@ -337,10 +370,14 @@ struct Browser {
     undrawn_since: Option<Instant>,
     /// The window comes before getting ready for pages.
     has_drawn: bool,
+    /// Whether the window has got another size since the last time something was drawn.
+    is_resized: bool,
     /// For `--pdf`. None before it has started.
     has_saved_pdf: Option<bool>,
     /// Lists, menus and messages of pages. Only those of the active tab show.
     overlays: Vec<Overlay>,
+    app_links: app_links::AppLinks,
+    capturing: capture::Capturing,
     tabs: Rc<Tabs>,
     servo: Servo,
     strip: Strip,
@@ -393,6 +430,10 @@ struct Browser {
     data: Option<PathBuf>,
     settings: Settings,
     import: Option<ImportDialog>,
+    /// For choosing what an extension may record.
+    capture_dialog: Option<CaptureDialog>,
+    /// When the page's picture last went to a recording.
+    last_shot: Option<Instant>,
     /// Cookies from another browser that the engine is still taking in.
     sign_ins: Option<sign_ins::Adding>,
     waker: Waker,
@@ -417,7 +458,7 @@ struct Browser {
     last_folder: Option<Place>,
 
     devtools: Option<Box<devtools::Panel>>,
-    pending_inspection: Option<(u64, devtools::Log)>,
+    pending_inspection: Option<devtools::Inspection>,
     find_bar: Option<FindBar>,
     /// What was looked for the last time.
     last_words: String,
@@ -426,8 +467,11 @@ struct Browser {
     notice: Option<Notice>,
     /// There if that is about pop-ups.
     pop_up_notice: Option<pop_ups::Shown>,
+    store: extension_store::Store,
     /// Since when it is the one about counting users.
     usage_note: Option<Instant>,
+    /// Whether `notice` only says that the key for the files is locked.
+    is_note_on_key: bool,
     tab_drag: Option<TabDrag>,
     /// The last click on a tab, when and where it was, until a second one makes it a double click.
     tab_press: Option<(TabId, Instant, DevicePoint)>,
@@ -447,6 +491,11 @@ struct Browser {
 
     address: TextField,
     is_address_focused: bool,
+    /// What the keys go to of the browser's own, if that is not a text box or a list which has them
+    /// by itself.
+    focus: Option<Spot>,
+    /// Since when Alt has been down with nothing else in between.
+    alt_since: Option<Instant>,
     /// Whether the user has changed the address since the bar got the focus.
     is_address_edited: bool,
     /// What the user has typed, also while the bar shows the address of a suggestion.
@@ -494,6 +543,12 @@ impl Browser {
     ) -> Result<Self, Box<dyn Error>> {
         let is_first = shared.is_none();
         let is_private = private::is_private();
+        // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
+        let files = (!options.is_hidden()).then(data_folder).transpose()?;
+        if is_first && let Some(files) = &files {
+            // As early as possible: what comes next waits for the key.
+            sealing::start(files);
+        }
         // Before the window, so that a mistake in an extension is reported right away.
         let extensions = match &shared {
             Some(shared) => shared.extensions.clone(),
@@ -502,8 +557,6 @@ impl Browser {
             None => Rc::new(load_extensions(&options.extensions, !options.is_hidden())?),
         };
 
-        // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
-        let files = (!options.is_hidden()).then(data_folder).transpose()?;
         // A private window reads the settings, the bookmarks and the history, but keeps nothing.
         let data = files.clone().filter(|_| !is_private);
         let saved_settings = match &start.from {
@@ -519,24 +572,14 @@ impl Browser {
         });
 
         // Wayland does not say which one is the main one, and keeps windows from being too large.
+        // A measurement is as large on every screen.
         let screen = (event_loop.primary_monitor())
-            .map(|screen| screen.size().to_logical::<f64>(screen.scale_factor()));
-        // Screens are often small there, and the usual window would stick out.
-        let small_screen = screen.filter(|screen| {
-            is_mi_os()
-                && !options.is_hidden()
-                && settings.window_size.is_none()
-                && (screen.width < 1280.0 || screen.height < 800.0)
-        });
-        let last_size = match small_screen {
-            Some(screen) => Some((screen.width * 0.8, screen.height * 0.8)),
-            None => settings.window_size,
-        };
+            .filter(|_| !options.is_hidden())
+            .map(|screen| screen.size().to_logical(screen.scale_factor()));
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
-            .with_inner_size(first_size(last_size, screen))
+            .with_inner_size(first_size(settings.window_size, screen))
             // Measuring opens many windows in a row, which must not disturb anyone.
-            .with_visible(!options.is_hidden() && !options.left_monitor)
             .with_active(!options.is_hidden() && !options.left_monitor);
         if options.left_monitor && is_first {
             attributes = attributes.with_position(left_monitor_position(event_loop)?);
@@ -551,15 +594,17 @@ impl Browser {
         }
         let is_maximized = match &start.from {
             Some(from) => from.is_maximized,
-            None => settings.is_maximized || small_screen.is_some(),
+            None => {
+                let is_first_size = settings.window_size.is_none();
+                settings.is_maximized || (is_first_size && screen.is_some_and(is_small))
+            }
         };
-        // The system's frame should not show for a moment, so Windows shows the window only once it
-        // has ours.
+        // What screen readers talk to has to be there before the window shows. The system's frame
+        // should not show for a moment either, so Windows shows the window only once it has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
         let is_shown_later = has_own_frame && cfg!(windows);
-        if is_shown_later {
-            attributes = attributes.with_visible(false);
-        } else {
+        attributes = attributes.with_visible(false);
+        if !is_shown_later {
             attributes = attributes.with_maximized(is_maximized);
         }
         attributes = frame::prepare(attributes, has_own_frame);
@@ -571,13 +616,16 @@ impl Browser {
             use winit::platform::x11::WindowAttributesExtX11;
 
             // The name of the desktop entry, also on Wayland. Desktops find the icon with it.
-            attributes = attributes.with_name(APP_ID, APP_ID);
+            let name = sanderling::flatpak::id().unwrap_or_else(|| APP_ID.into());
+            attributes = attributes.with_name(name.clone(), name);
             // So that the desktop knows which start this window is from.
             if is_first && let Some(token) = event_loop.read_token_from_env() {
                 attributes = attributes.with_activation_token(token);
             }
         }
         let window = event_loop.create_window(attributes)?;
+        let seen = Some(&window).filter(|_| !options.is_hidden());
+        let accessible = Accessible::new(event_loop, seen, waker.clone_box());
         // The frame should not change its colour once the engine is there.
         if let Some(appearance) = settings.appearance {
             window.set_theme(Some(appearance.theme()));
@@ -601,8 +649,8 @@ impl Browser {
             window.set_maximized(true);
             window.frame.refresh(&window);
         }
-        if is_shown_later || (options.left_monitor && !options.is_hidden()) {
-            // Windows opens it on the main monitor and then moves it, so show it only now.
+        if !options.is_hidden() {
+            // With a position, Windows opens it on the main monitor first and then moves it.
             window.set_visible(true);
         }
         let context = Rc::new(
@@ -678,9 +726,14 @@ impl Browser {
             servo_theme(theme),
         );
         pop_ups::choose(&tabs, &settings);
+        capture::choose(&tabs, &settings);
+        tabs.devtools_wanted.set(settings.devtools_width);
         let id = shared.windows.add(tabs.clone());
         tabs.zoom.set(settings.zoom.unwrap_or(1.0));
         tabs.sleep_after.set(settings.sleep_after());
+        if data.is_some() {
+            let _ = tabs.ahead.set(shared.ahead.clone());
+        }
         let bookmarks = bookmarks.and_then(|bookmarks| bookmarks.join().ok());
         tabs.shows_bookmarks
             .set(bookmarks.as_ref().is_some_and(Bookmarks::shows_bar));
@@ -712,18 +765,24 @@ impl Browser {
             let runner = Runner::new(&servo, area.clone());
             shared.proxy_script.replace(Some(runner));
             extensions.start(&servo, area, content.clone(), shared.windows.clone());
+            let control = Control::new(servo.clone(), shared.windows.clone(), waker.clone_box());
+            extensions.set_page_control(Rc::new(control));
         }
 
         let context_of_note = context.clone();
         let context_of_full_screen_note = context.clone();
         let mut browser = Self {
+            accessible,
             popup: None,
             side_panel: SidePanel::new(context.clone()),
             title: String::new(),
             undrawn_since: None,
             has_drawn: false,
+            is_resized: false,
             has_saved_pdf: None,
             overlays: Vec::new(),
+            app_links: app_links::AppLinks::default(),
+            capturing: capture::Capturing::new(context.clone()),
             tabs,
             servo,
             strip,
@@ -757,6 +816,8 @@ impl Browser {
             data,
             settings,
             import: None,
+            capture_dialog: None,
+            last_shot: None,
             sign_ins: None,
             waker: waker.clone(),
             is_closing: false,
@@ -778,7 +839,9 @@ impl Browser {
             passkeys: Passkeys::default(),
             notice: None,
             pop_up_notice: None,
+            store: Default::default(),
             usage_note: None,
+            is_note_on_key: false,
             tab_drag: None,
             tab_press: None,
             printing: None,
@@ -791,6 +854,8 @@ impl Browser {
             chosen_folder: Arc::default(),
             address: TextField::default(),
             is_address_focused: false,
+            focus: None,
+            alt_since: None,
             is_address_edited: false,
             typed: String::new(),
             suggestions: None,
@@ -839,11 +904,15 @@ impl Browser {
             browser.open_pinned();
         }
         browser.has_last_session = browser.session.as_ref().is_some_and(Session::has_last);
-        if has_crashed && browser.has_last_session {
+        if !is_private && sanderling_vault::status() == sanderling_vault::Status::Locked {
+            browser.say_locked();
+        } else if !is_private && sanderling_vault::has_lost_key() {
+            browser.say_key_lost();
+        } else if has_crashed && browser.has_last_session {
             browser.offer_session();
         } else if browser.settings.reopen_tabs && browser.has_last_session {
             let asked_for = browser.tabs.id_at(0).filter(|_| has_address);
-            browser.reopen_session();
+            browser.reopen_session(browser.settings.start_asleep);
             if let Some(index) = asked_for.and_then(|tab| browser.tabs.index_of(tab)) {
                 // What the user has just asked for, such as a link in a mail, stays in front.
                 browser.tabs.activate(index);
@@ -889,10 +958,13 @@ impl Browser {
         }
         self.tabs.clean_up();
         self.update_controls();
+        self.update_app_links();
+        self.update_captures();
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
         self.ask_where_to_save();
+        self.take_copied_picture();
         self.update_extensions();
         self.take_chosen_folder();
         for webview in &changes.started_from {
@@ -902,6 +974,7 @@ impl Browser {
         if changes.has_new_notices {
             self.update_notices();
         }
+        self.update_capture_dialog();
         self.update_from_extensions();
         let is_switched = self.tabs.is_switched.take();
         if changes.has_new_buttons || is_switched {
@@ -914,6 +987,8 @@ impl Browser {
         if self.pending_inspection.is_some() {
             self.finish_inspection(is_switched);
         }
+        self.tabs.inspector.hear_debugger();
+        self.tabs.inspector.hear_network();
         if self.devtools.is_some() {
             self.update_devtools(is_switched);
         }
@@ -921,6 +996,7 @@ impl Browser {
             self.page_input = None;
             self.close_popup();
             self.close_lists();
+            self.overlays.iter_mut().for_each(Overlay::hidden);
             self.close_find_bar();
             self.address.set("");
             // An empty tab is for typing an address in.
@@ -929,7 +1005,9 @@ impl Browser {
             self.point();
             self.tabs.is_changed.set(true);
         }
+        self.update_protected_note(is_switched);
         self.update_pop_ups(is_switched);
+        self.update_store_offer();
         if changes.has_new_downloads {
             let is_current = self.shared.windows.current() == self.id;
             self.show_new_downloads(is_current);
@@ -1039,6 +1117,13 @@ impl Browser {
         }
     }
 
+    /// For a page that was opened from outside of this process, where the click was.
+    fn allow_one_download(&self, page: Option<&servo::WebView>) {
+        if let (Some(downloads), Some(page)) = (&self.downloads, page) {
+            downloads.allow_one(page.id());
+        }
+    }
+
     fn note_input(&self) {
         self.tabs.last_input.set(Some(Instant::now()));
         self.extensions.note_input(Instant::now());
@@ -1086,7 +1171,7 @@ impl Browser {
     }
 
     fn draw(&mut self) {
-        self.tabs.is_frame_ready.set(false);
+        let has_new_frame = self.tabs.is_frame_ready.take();
         self.undrawn_since = None;
         self.has_drawn = true;
         self.update_popup();
@@ -1094,12 +1179,23 @@ impl Browser {
             popup.prepare();
         }
         self.prepare_side_panel();
+        let page = self.tabs.page();
+        if page.is_none()
+            && has_new_frame
+            && let Some(hidden) = self.tabs.any_page()
+        {
+            // While an empty tab is in front, the pages behind it have nothing to show. But the engine
+            // tells of its frame again and again until somebody paints it, and each time the
+            // window would be drawn again.
+            hidden.paint();
+        }
         // A page that has nothing to show yet draws nothing, and must not leave another page's
         // picture under its own address.
         self.clear();
-        if let Some(page) = self.tabs.page() {
+        if let Some(page) = page {
             page.paint();
         }
+        self.show_to_captures();
         if self.tabs.strip_height() > 0 {
             // A minimized window has no size on Windows. When it is back, the strip counts as changed.
             let has_room = self.window.inner_size().width > 0;
@@ -1117,9 +1213,11 @@ impl Browser {
                     self.downloads_view,
                     &self.buttons,
                     self.bookmarks.as_ref().map(|_| &self.bookmarks_view),
+                    self.capturing.sign.as_ref(),
                     self.is_bookmarked,
                     self.drop,
                     self.hovered,
+                    self.tab_in_sight(),
                 );
                 self.strip.draw(&mut self.fonts, &view);
                 let scale = view.scale;
@@ -1172,6 +1270,9 @@ impl Browser {
         if let Some(printing) = &mut self.printing {
             printing.window.draw(&mut self.fonts, self.theme);
         }
+        if self.import.is_none() {
+            self.draw_focus();
+        }
         for menu in &mut self.menus {
             menu.draw(&mut self.fonts, self.theme);
         }
@@ -1179,8 +1280,13 @@ impl Browser {
             && !self.tabs.is_fullscreen.get()
         {
             dialog.draw(self.theme);
+            self.draw_focus();
+        }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.draw(&mut self.fonts, self.theme);
         }
         // On top of everything that a page can have shown.
+        self.draw_small_capture_sign();
         if let Some(site) = self.tabs.fills_screen() {
             let room = self.room();
             (self.full_screen_note).draw(&site, &mut self.fonts, self.theme, room);
@@ -1188,6 +1294,13 @@ impl Browser {
         self.draw_frame();
         self.window.pre_present_notify();
         self.context.present();
+        self.accessible.note_picture();
+        // On X11 without a driver for the graphics card, the first picture after that still goes into a
+        // buffer of the old size, and shows shifted. Pages soon draw another one, but the page of a new
+        // tab stayed like that until the mouse moved.
+        if std::mem::take(&mut self.is_resized) && cfg!(target_os = "linux") {
+            self.window.request_redraw();
+        }
     }
 
     fn draw_private_note(&mut self) {
@@ -1260,9 +1373,11 @@ impl Browser {
             self.downloads_view,
             &self.buttons,
             self.bookmarks.as_ref().map(|_| &self.bookmarks_view),
+            self.capturing.sign.as_ref(),
             self.is_bookmarked,
             self.drop,
             self.hovered,
+            self.tab_in_sight(),
         );
         look(&view, &self.strip)
     }
@@ -1320,7 +1435,23 @@ impl Browser {
                 &mut self.fonts,
                 room,
             );
+            if overlay.as_ref().is_some_and(|overlay| overlay.is_dialog() || overlay.is_color()) {
+                // It is what the keys are for now.
+                self.focus = None;
+            }
             self.overlays.extend(overlay);
+            self.window.request_redraw();
+        }
+        for (page, accepts, text) in self.tabs.dialog_answers.take() {
+            let is_it = |overlay: &&mut Overlay| overlay.page == Some(page) && overlay.is_dialog();
+            if let Some(overlay) = self.overlays.iter_mut().find(is_it) {
+                overlay.answer_dialog(accepts, text.as_deref());
+                if accepts {
+                    let text = text.unwrap_or_default();
+                    self.tabs.accepted_dialogs.borrow_mut().insert(page, text);
+                }
+            }
+            self.overlays.retain(|overlay| !overlay.is_closed());
             self.window.request_redraw();
         }
         for id in self.tabs.hidden_controls.take() {
@@ -1332,7 +1463,15 @@ impl Browser {
         }
         let panel = self.tabs.panel_page.get();
         self.overlays
-            .retain(|overlay| self.tabs.has(overlay.page) || Some(overlay.page) == panel);
+            .retain(|overlay| match overlay.page {
+                Some(page) => self.tabs.has(page) || Some(page) == panel,
+                None => self.tabs.page().is_none(),
+            });
+        let has_dialog = |page: &servo::WebViewId| {
+            let mut overlays = self.overlays.iter();
+            overlays.any(|overlay| overlay.page == Some(*page) && overlay.is_dialog())
+        };
+        self.tabs.dialogs.borrow_mut().retain(|page, _| has_dialog(page));
         self.update_ime();
     }
 
@@ -1374,10 +1513,14 @@ impl Browser {
             Outcome::Open(url) => {
                 self.tabs.open(Some(url), false);
             }
+            Outcome::Search(url) => {
+                self.tabs.open_new(Some(url), true);
+            }
             Outcome::OpenWindow(url, is_private) => self.open_window(Some(url), is_private),
             Outcome::Copy(url) => copy(&address::for_copying(&url)),
             Outcome::SaveLink(page, url) => self.save_file(url, SavedFrom::Link, page),
             Outcome::SaveFile(page, url, from) => self.save_file(url, SavedFrom::Page(from), page),
+            Outcome::CopyPicture(page, url, from) => self.copy_picture(url, from, page),
             Outcome::SavePage => self.save_page(),
             Outcome::Extension(click) => self.extensions.menu_clicked(
                 click.page,
@@ -1385,6 +1528,11 @@ impl Browser {
                 &click.item,
                 &click.info,
             ),
+            Outcome::OpenApp(url) => self.open_app(url),
+            Outcome::Consent(page, consent, chosen) => {
+                self.capture_answered(page, consent, &chosen);
+            }
+            Outcome::Share(page, chosen) => self.screen_chosen(page, chosen),
             Outcome::Stays | Outcome::Closed => {}
         }
         self.window.request_redraw();
@@ -1444,6 +1592,9 @@ impl Browser {
         if let Some(dialog) = &mut self.import {
             dialog.theme_changed();
         }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.theme_changed();
+        }
         if let Some(printing) = &mut self.printing {
             printing.window.theme_changed();
         }
@@ -1452,6 +1603,7 @@ impl Browser {
 
     /// Call this when the window has another size.
     fn resized(&mut self) {
+        self.is_resized = true;
         self.frame_changed();
         self.window.note_size();
         self.close_popup();
@@ -1467,7 +1619,7 @@ impl Browser {
         let panel = (self.tabs.panel_page.get()).map(|page| (page, self.panel_room()));
         for overlay in &mut self.overlays {
             match panel {
-                Some((page, room)) if page == overlay.page => overlay.center(room),
+                Some((page, room)) if Some(page) == overlay.page => overlay.center(room),
                 _ => overlay.center(room),
             }
         }
@@ -1483,6 +1635,9 @@ impl Browser {
         if let Some(dialog) = &mut self.import {
             dialog.arrange(&mut self.fonts, room);
         }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.arrange(&mut self.fonts, room);
+        }
         if let Some(printing) = &mut self.printing {
             printing.window.arrange(room);
         }
@@ -1490,12 +1645,21 @@ impl Browser {
 
     fn overlay_key(&mut self, event: &KeyEvent) {
         let modifiers = self.modifiers;
+        if self.go_to_consent(event) {
+            return;
+        }
         self.use_overlay(|overlay| {
+            let is_list = !overlay.is_dialog() && !overlay.is_color();
             match &event.logical_key {
                 Key::Named(NamedKey::Enter) => return overlay.accept(),
                 Key::Named(NamedKey::Escape) => return overlay.dismiss(),
                 Key::Named(NamedKey::ArrowDown) => overlay.step(true),
                 Key::Named(NamedKey::ArrowUp) => overlay.step(false),
+                Key::Named(NamedKey::Space) if is_list => return overlay.accept(),
+                Key::Named(NamedKey::Home) if is_list => overlay.step_to_end(false),
+                Key::Named(NamedKey::End) if is_list => overlay.step_to_end(true),
+                Key::Named(NamedKey::PageDown) if is_list => overlay.step_page(true),
+                Key::Named(NamedKey::PageUp) if is_list => overlay.step_page(false),
                 key => {
                     if let Some(field) = overlay.field() {
                         edit(field, event, modifiers);
@@ -1615,12 +1779,23 @@ impl Browser {
         }
     }
 
+    /// Takes the keys away from the address bar, without giving them to the page.
+    fn leave_address(&mut self) {
+        self.is_address_focused = false;
+        self.is_address_edited = false;
+        self.suggestions = None;
+        self.show_address();
+        self.address.compose("");
+        self.redraw_strip();
+    }
+
     /// Moves the focus to the address bar or to the page.
     fn focus_address(&mut self, focus: bool) {
-        if focus && let Some(panel) = &mut self.devtools {
-            panel.blur();
+        if focus {
+            self.blur_dock();
         }
         self.side_panel.set_focused(false);
+        self.focus = None;
         self.is_address_focused = focus;
         self.is_address_edited = false;
         self.suggestions = None;
@@ -1678,13 +1853,23 @@ impl Browser {
             Key::Named(NamedKey::Tab) if self.suggestions.is_some() => {
                 return self.step_suggestion(!self.modifiers.shift_key());
             }
-            Key::Named(NamedKey::Tab) => return self.focus_address(false),
+            Key::Named(NamedKey::Tab) => {
+                let forward = !self.modifiers.shift_key();
+                return self.step_out(Spot::Bar(Target::Address), forward, event);
+            }
             Key::Named(NamedKey::Delete)
                 if self.modifiers == ModifiersState::SHIFT && self.forget_suggestion() =>
             {
                 return;
             }
-            Key::Named(NamedKey::ContextMenu) => return self.open_address_menu(None),
+            Key::Named(NamedKey::ContextMenu) => {
+                self.open_address_menu(None);
+                return self.choose_first();
+            }
+            Key::Named(NamedKey::F10) if self.modifiers.shift_key() => {
+                self.open_address_menu(None);
+                return self.choose_first();
+            }
             _ => {}
         }
         if edit(&mut self.address, event, self.modifiers) {
@@ -1728,7 +1913,7 @@ impl Browser {
         if self.pressed == Some(Pressed::Address) {
             return self.drag_address();
         }
-        if self.drag_side_edge() || self.drag_panel_edge() {
+        if self.drag_side_edge() || self.drag_panel_edge() || self.drag_dock_edge() {
             return;
         }
         self.drag_bookmark();
@@ -1743,6 +1928,7 @@ impl Browser {
             .as_ref()
             .and_then(|popup| popup.point(self.cursor));
         self.point_at_side();
+        self.point_at_dock();
         let is_on_strip = !self.is_on_page_area();
         let mut is_on_list = self.point_at_panels() || self.notices.contains(self.cursor) || self.on_devtools() || self.picking_element() && !is_on_strip;
         if let Some(list) = &mut self.download_list {
@@ -1758,6 +1944,11 @@ impl Browser {
             }
         }
         if let Some(dialog) = &mut self.import
+            && dialog.mouse_moved(self.cursor)
+        {
+            self.window.request_redraw();
+        }
+        if let Some(dialog) = &mut self.capture_dialog
             && dialog.mouse_moved(self.cursor)
         {
             self.window.request_redraw();
@@ -1783,6 +1974,7 @@ impl Browser {
         // Nothing else on the page works while a list or a message is open.
         let is_covered = overlay.is_some()
             || self.import.is_some()
+            || self.capture_dialog.is_some()
             || self.printing.is_some()
             || has_password_window;
         if overlay.is_some_and(|overlay| overlay.mouse_moved(self.cursor)) {
@@ -1841,6 +2033,7 @@ impl Browser {
             self.window.set_cursor(match hovered {
                 _ if edge.is_some() => edge.map_or(CursorIcon::Default, CursorIcon::from),
                 _ if is_panel_free && self.panel_part() == Some(Part::Edge) => CursorIcon::EwResize,
+                _ if self.is_on_dock_edge() => CursorIcon::EwResize,
                 Some(Target::Address) => CursorIcon::Text,
                 Some(Target::SideEdge) => CursorIcon::EwResize,
                 None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
@@ -1882,6 +2075,40 @@ impl Browser {
     }
 
     fn mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        self.alt_since = None;
+        let is_down = state == ElementState::Pressed;
+        let focus = self.focus.filter(|_| is_down);
+        if focus.is_some() && self.is_on_page_area() {
+            // Before the page hears of the click.
+            self.leave_focus();
+        }
+        self.use_mouse_button(state, button);
+        // Only now, as a tab that has the keys can be elsewhere without them.
+        if self.focus.is_some() && self.focus == focus {
+            self.leave_focus();
+        }
+    }
+
+    /// The mouse was used, so the ring goes away and the keys go where they go without it.
+    fn leave_focus(&mut self) {
+        self.focus = None;
+        if let Some(page) = self.tabs.page() {
+            page.set_focused(self.has_page_focus());
+        }
+        self.redraw_strip();
+    }
+
+    /// Whether the page is what has the keys, as far as the rest of the window goes.
+    fn has_page_focus(&self) -> bool {
+        !self.is_address_focused
+            && self.focus.is_none()
+            && !self.is_finding()
+            && !self.side_panel.is_focused()
+            && !self.has_devtools_focus()
+            && self.printing.is_none()
+    }
+
+    fn use_mouse_button(&mut self, state: ElementState, button: MouseButton) {
         self.note_input();
         if self.click_frame(state, button) {
             return;
@@ -1899,6 +2126,17 @@ impl Browser {
             self.release_bookmark(drag);
             return self.point();
         }
+        if is_down
+            && self.is_on_page_area()
+            && let Some(dialog) = &mut self.capture_dialog
+        {
+            self.pressed = Some(Pressed::List);
+            if button == MouseButton::Left {
+                let wish = dialog.click(self.cursor);
+                self.use_capture_dialog(wish);
+            }
+            return;
+        }
         if is_down && (self.press_on_notices() || self.press_on_suggestions(button)) {
             self.pressed = Some(Pressed::List);
             return;
@@ -1907,6 +2145,7 @@ impl Browser {
             self.release_tab();
             self.release_side_edge();
             self.release_panel_edge();
+            self.release_dock();
             if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
                 overlay.release();
             }
@@ -1950,16 +2189,14 @@ impl Browser {
             return;
         }
         let is_on_page_area = self.is_on_page_area();
-        if let Some(dialog) = &mut self.import
-            && is_on_page_area
+        if self.import.is_some() && is_on_page_area
         {
             if !is_down {
                 return self.release();
             }
             self.pressed = Some(Pressed::List);
             if button == MouseButton::Left {
-                let wish = dialog.click(self.cursor, &mut self.fonts);
-                self.use_import(wish);
+                self.click_import();
             }
             return;
         }
@@ -2185,6 +2422,10 @@ impl Browser {
         let Some(target) = self.target() else {
             return self.press_on_frame(button);
         };
+        self.click_target(target, button);
+    }
+
+    fn click_target(&mut self, target: Target, button: MouseButton) {
         if self.click_bar(target, button) {
             return;
         }
@@ -2207,6 +2448,9 @@ impl Browser {
                 self.tabs.open(None, true);
             }
             (Target::SideToggle, _) => self.fold_side(),
+            (Target::StopCapture, MouseButton::Left) => self.tabs.stop_captures(),
+            (Target::Capture, MouseButton::Left) => self.show_capturing_tab(),
+            (Target::StopCapture | Target::Capture, _) => {}
             (Target::SideEdge, _) => self.press_on_side_edge(),
             (Target::Back, _) => self.back(),
             (Target::Forward, _) => self.forward(),
@@ -2226,6 +2470,7 @@ impl Browser {
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
+        self.alt_since = None;
         let (x, y, mode) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 let notch = NOTCH * self.window.scale_factor();
@@ -2241,14 +2486,17 @@ impl Browser {
         if is_on_suggestions || self.scroll_menu(y) {
             return;
         }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.scroll(y);
+            return self.window.request_redraw();
+        }
         if self.printing.is_some() {
             return self.scroll_printing(y);
         }
         let is_on_popup =
             (self.popup.as_ref()).is_some_and(|popup| popup.point(self.cursor).is_some());
         if !is_on_popup && self.on_devtools() {
-            self.devtools.as_mut().unwrap().scroll(y);
-            self.window.request_redraw();
+            self.scroll_dock(x, y);
             return;
         }
         if !is_on_popup && self.scroll_side(y) {
@@ -2285,9 +2533,21 @@ impl Browser {
     // The keyboard
 
     fn key(&mut self, event: &KeyEvent) {
+        self.mend_focus();
+        self.use_key(event);
+        self.mend_focus();
+    }
+
+    fn use_key(&mut self, event: &KeyEvent) {
         let is_down = event.state == ElementState::Pressed;
+        if self.capture_dialog_key(event) || self.watch_alt(event) {
+            return;
+        }
         if is_down {
             self.note_input();
+            if self.panel_key(event) {
+                return;
+            }
             if let Some(dialog) = &self.import
                 && !self.is_address_focused
             {
@@ -2319,7 +2579,12 @@ impl Browser {
             if self.devtools_focused() && !self.is_for_browser(event) {
                 return self.devtools_key(event);
             }
-            if self.shortcut(event) || self.extension_shortcut(event.physical_key) {
+            // First those of extensions, as in Chromium.
+            if self.extension_command(event.physical_key)
+                || self.interface_shortcut(event)
+                || self.shortcut(event)
+                || self.extension_button(event.physical_key)
+            {
                 return;
             }
         }
@@ -2329,6 +2594,9 @@ impl Browser {
             } else if is_down {
                 self.menu_key(event);
             }
+            return;
+        }
+        if self.popup.is_none() && self.strip_key(event) {
             return;
         }
         if self.devtools_focused() {
@@ -2358,6 +2626,8 @@ impl Browser {
             if is_down {
                 self.password_key(event);
             }
+        } else if self.focus.is_some() {
+            // It has used the key already if it could.
         } else if self.side_panel.is_focused() {
             self.side_panel
                 .notify_input_event(InputEvent::Keyboard(keyboard_event));
@@ -2370,9 +2640,15 @@ impl Browser {
                 && !event.repeat
                 && self.modifiers == keys::COMMAND
                 && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("s"));
+            let is_tab = is_down
+                && matches!(event.logical_key, Key::Named(NamedKey::Tab))
+                && self.modifiers.difference(ModifiersState::SHIFT).is_empty();
             let event = InputEvent::Keyboard(keyboard_event);
             let is_down = is_press(&event);
             let id = page.notify_input_event(event);
+            if is_tab {
+                self.tabs.tab_key.set(Some((id, !self.modifiers.shift_key())));
+            }
             if is_save {
                 self.tabs.save_key.set(Some(id));
             }
@@ -2419,7 +2695,6 @@ impl Browser {
                 (NamedKey::Home, ALT) => self.go_home(),
                 (NamedKey::F3, _) => self.find_next(!modifiers.shift_key()),
                 (NamedKey::F5, _) => self.reload(),
-                (NamedKey::F6, _) => self.focus_address(true),
                 (NamedKey::F11, _) => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
                 (NamedKey::F4, CONTROL) => self.tabs.close(self.tabs.active_index()),
                 (NamedKey::Tab, CONTROL) => self.next_tab(true),
@@ -2492,8 +2767,8 @@ impl Browser {
         true
     }
 
-    /// Alt+1 is the first extension's button. On a Mac it types a character, so it is Ctrl+1.
-    fn extension_shortcut(&mut self, physical_key: PhysicalKey) -> bool {
+    /// The keys that an extension suggests for something.
+    fn extension_command(&mut self, physical_key: PhysicalKey) -> bool {
         let command = self
             .shortcuts
             .iter()
@@ -2505,6 +2780,11 @@ impl Browser {
             }
             return true;
         }
+        false
+    }
+
+    /// Alt+1 is the first extension's button. On a Mac it types a character, so it is Ctrl+1.
+    fn extension_button(&mut self, physical_key: PhysicalKey) -> bool {
         let modifier = if cfg!(target_os = "macos") {
             ModifiersState::CONTROL
         } else {
@@ -2521,6 +2801,9 @@ impl Browser {
     }
 
     fn ime(&mut self, event: Ime) {
+        if self.editor.is_none() && matches!(self.focus, Some(Spot::Tab(_) | Spot::Bar(_))) {
+            return;
+        }
         if let Some(editor) = &mut self.editor {
             if let Ime::Commit(text) = event {
                 editor.field().insert(&text);
@@ -2535,8 +2818,7 @@ impl Browser {
             }
         } else if self.devtools_focused() {
             if let Ime::Commit(text) = event {
-                self.devtools.as_mut().unwrap().insert(&text);
-                self.window.request_redraw();
+                self.insert_in_dock(&text);
             }
         } else if self.is_finding() {
             if let Ime::Commit(text) = event {
@@ -2659,6 +2941,7 @@ impl Browser {
             && !self.is_address_focused
             && !self.is_finding()
             && !self.side_panel.is_focused()
+            && self.focus.is_none()
             && !self.tabs.is_fullscreen.get()
             && self.printing.is_none()
             && overlay(&mut self.overlays, &self.tabs).is_none()
@@ -2729,8 +3012,11 @@ impl Browser {
         self.draw_if_overdue();
         let tabs = self.tabs.clone();
         let session = (self.session.as_mut()).and_then(|session| session.tick(|| tabs.saved()));
+        self.leave_page();
+        let accessible = self.tick_accessible();
         let next = self.tabs.tick().into_iter();
         next.chain(session)
+            .chain(accessible)
             .chain(dropping)
             .chain(side)
             .chain(printing)
@@ -2775,6 +3061,11 @@ struct App {
     /// None before the first window.
     shared: Option<Rc<Shared>>,
     windows: Vec<Browser>,
+    /// The window that is to be in front although the mouse was pressed in another. macOS brings
+    /// that one to the front once more when the button is let go.
+    front: Option<u64>,
+    /// The button has been let go since then.
+    is_front_due: bool,
     failure: Option<Box<dyn Error>>,
     /// None for those that do not share, and once this one has finished.
     only: Option<running::Only>,
@@ -2789,8 +3080,17 @@ impl App {
         let restart = (self.shared.as_ref()).and_then(|shared| shared.restart.take());
         // Saves the cookies, which the next one reads.
         self.close();
+        // Page processes have given theirs by now, or are gone.
+        servo::save_machine_code();
+        // Page processes say theirs themselves.
+        if !has_sandbox() && std::env::var_os("SANDERLING_MACHINE_CODE_COUNTS").is_some() {
+            let counts = js::report_machine_code();
+            let id = std::process::id();
+            eprintln!("machine code counts: {{\"pid\":{id},\"counts\":{counts}}}");
+        }
         // The next one would hand its tabs to this one otherwise.
         self.only = None;
+        updates::finish();
         match restart {
             Some(restart) => Ok(restart.start()?),
             None => Ok(()),
@@ -2825,6 +3125,9 @@ impl App {
         let changes = shared.take_changes();
         for window in &mut self.windows {
             window.update(&changes);
+            if window.tabs.look_for_captures() {
+                window.update_notices();
+            }
         }
         self.answer_settings_pages(&shared, changes.has_update_news);
         self.share_changes(&shared);
@@ -2934,6 +3237,7 @@ impl App {
                     if let Some(start) = self.current().map(|window| window.start(url, None)) {
                         self.open_window(event_loop, start);
                         if let Some(window) = self.windows.last() {
+                            window.allow_one_download(window.tabs.page().as_ref());
                             window.come_to_front(event_loop);
                         }
                     }
@@ -2956,7 +3260,8 @@ impl App {
     fn open_link(&mut self, event_loop: &ActiveEventLoop, url: Option<Url>) {
         if let Some(window) = self.current() {
             window.tabs.note_use();
-            window.tabs.open(url, true);
+            let page = window.tabs.open(url, true);
+            window.allow_one_download(page.as_ref());
             window.come_to_front(event_loop);
         }
     }
@@ -3011,7 +3316,10 @@ impl App {
     fn open_window(&mut self, event_loop: &ActiveEventLoop, start: Start) {
         let shared = self.shared.clone();
         match Browser::open(event_loop, &self.waker, &self.options, shared, start) {
-            Ok(window) => self.windows.push(window),
+            Ok(window) => {
+                self.front = Some(window.id);
+                self.windows.push(window);
+            }
             Err(error) => eprintln!("sanderling: could not open a window: {error}"),
         }
     }
@@ -3135,6 +3443,13 @@ impl ApplicationHandler<Wake> for App {
     /// Input and redraws are done. A busy page wakes the event loop all the time, and would never
     /// let them through if its work came first.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "macos") && std::mem::take(&mut self.is_front_due) {
+            // Only now, because macOS does it after the event.
+            let front = self.front.take();
+            if let Some(window) = self.windows.iter().find(|window| Some(window.id) == front) {
+                window.window.focus_window();
+            }
+        }
         if self.is_awake {
             self.turn(event_loop);
         }
@@ -3159,10 +3474,17 @@ impl ApplicationHandler<Wake> for App {
                 browser.tabs.note_use();
             }
         }
+        if let WindowEvent::MouseInput { state, .. } = &event {
+            match state {
+                ElementState::Pressed => self.front = None,
+                ElementState::Released => self.is_front_due = self.front.is_some(),
+            }
+        }
         if self.travel_takes(&event) {
             return self.turn(event_loop);
         }
         let browser = &mut self.windows[index];
+        browser.accessible.window_event(&browser.window, &event);
         if matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -3199,6 +3521,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.focus_frame(false);
                 browser.tabs.stop_cycling();
                 browser.close_suggestions();
+                browser.alt_since = None;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 browser.modifiers = modifiers.state();
@@ -3274,9 +3597,11 @@ fn view<'a>(
     downloads: Option<DownloadsView>,
     extensions: &'a [ButtonView],
     bookmarks: Option<&'a BookmarksView>,
+    capture: Option<&'a CaptureSign>,
     is_bookmarked: Option<bool>,
     drop: Option<DropPlace>,
     hovered: Option<Target>,
+    in_sight: usize,
 ) -> View<'a> {
     let scale = window.scale_factor();
     let page = tabs.page();
@@ -3288,6 +3613,7 @@ fn view<'a>(
         tabs: views,
         has_tabs: tabs.side.get().is_none(),
         active: tabs.active_index(),
+        in_sight,
         can_go_back: page.is_some() && tabs.steps(false).is_some(),
         can_go_forward: page.is_some() && tabs.steps(true).is_some(),
         address,
@@ -3297,6 +3623,7 @@ fn view<'a>(
         downloads,
         extensions,
         bookmarks: bookmarks.filter(|_| tabs.shows_bookmarks.get()),
+        capture,
         is_bookmarked,
         drop,
         hovered,
@@ -3329,7 +3656,6 @@ fn start_engine(
     lists::load(&ad_blocker, &list_folders);
     if let Some(data) = &data {
         sign_ins::remove(data);
-        sign_ins::protect();
     }
     // Cookies, what sites store, and downloaded files.
     let profile = data.as_ref().map(|data| data.join("profile"));
@@ -3349,6 +3675,9 @@ fn start_engine(
         let path = files.join("history.redb");
         Rc::new(RefCell::new(History::open(path, move || waker.wake())))
     });
+    if let Some(history) = &history {
+        extensions.set_history(Rc::new(Past(history.clone())));
+    }
     if let Some(profile) = &profile {
         for earlier in EARLIER_DISK_CACHES {
             sanderling_store::earlier::delete(&profile.join(earlier));
@@ -3358,12 +3687,25 @@ fn start_engine(
     let disk_cache = disk_cache.as_ref().and_then(|path| path.to_str());
 
     let has_webgl = cfg!(feature = "webgl") && settings.webgl.unwrap_or(true);
+    if let Some(profile) = &profile {
+        crate::capture::keep_names_in(profile.clone());
+    }
+    crate::capture::prepare_echo();
     // Private windows are a process of their own.
     if private::is_private() || !settings.guess_links.unwrap_or(true) {
         net::link_guesses::turn_off();
     }
+    sanderling_media::set_hardware_decoding(settings.hardware_decoding.unwrap_or(true));
     if private::is_private() || !settings.machine_code.unwrap_or(true) {
         servo::turn_off_stored_machine_code();
+    }
+    crate::appearance::read_reduced_motion();
+    // Not for measurements of a single page and agents: their profile goes with them.
+    if let Some(profile) = profile.as_ref().filter(|_| !private::is_private()) {
+        keep_machine_code(profile, &settings);
+    }
+    if std::env::var_os("SANDERLING_MACHINE_CODE_COUNTS").is_some() {
+        servo::count_machine_code();
     }
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),
@@ -3371,7 +3713,9 @@ fn start_engine(
         // Not for measurements, nor for agents, which start the engine elsewhere: nobody would
         // expect the window of Windows.
         dom_credential_management_enabled: !options.measure && sanderling_passkeys::is_available(),
-        ..preferences(has_webgl)
+        // Nothing comes of it before a screen reader asks.
+        accessibility_enabled: true,
+        ..sanderling::engine::preferences(has_webgl)
     };
     let engine_options = Opts {
         config_dir: profile,
@@ -3422,9 +3766,11 @@ fn start_engine(
         .build();
     servo.setup_logging();
     servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
+    servo.turn_privacy_control(settings.privacy_control.unwrap_or(true));
     proxies.set_downloader(servo.network_manager().downloader());
     // The normal windows see to it.
     let (mut updates, mut usage) = (None, None);
+    let mut extension_updates = None;
     if let Some(data) = &data {
         let downloader = servo.network_manager().downloader();
         lists::keep_up_to_date(&ad_blocker, list_folders.clone(), downloader.clone());
@@ -3433,6 +3779,10 @@ fn start_engine(
             let is_on = settings.usage_report.unwrap_or(true);
             usage = Usage::start(is_on, is_new, data, downloader.clone());
         }
+        let get = store_getter(downloader.clone());
+        let is_extension_on = settings.extension_updates.unwrap_or(true);
+        extension_updates =
+            Some(Updater::start(&extensions, is_extension_on, get, waker.clone_box()));
         updates = Updates::start(is_on, downloader, waker.clone_box());
     }
 
@@ -3455,6 +3805,7 @@ fn start_engine(
         text_size,
         system_theme,
         updates,
+        extension_updates,
         usage,
         is_telling: Cell::default(),
         restart: RefCell::default(),
@@ -3465,6 +3816,8 @@ fn start_engine(
         bookmarks_from: Cell::default(),
         questions,
         are_settings_stale: Cell::default(),
+        // Private windows know nobody, and measurements should not have another page beside theirs.
+        ahead: Rc::new(Ahead::new(settings.gmail_ahead && data.is_some() && !options.is_hidden())),
         moves: Default::default(),
         travelling: Default::default(),
     }))
@@ -3476,12 +3829,46 @@ pub fn proxies(
     follows_system: bool,
     allow: impl Fn(&str) + Send + Sync + 'static,
 ) -> Proxies {
+    let all = std::env::var("all_proxy").or_else(|_| std::env::var("ALL_PROXY"));
     let variables = Rules::from_variables(
         &preferences.network_http_proxy_uri,
         &preferences.network_https_proxy_uri,
+        &all.unwrap_or_default(),
         &preferences.network_http_no_proxy,
     );
     Proxies::new(variables, follows_system, allow)
+}
+
+/// Keeps machine code of sites on the disk, and deletes what there is if the user does not want that.
+fn keep_machine_code(profile: &Path, settings: &Settings) {
+    let folder = profile.join("machine-code");
+    let kept = settings.machine_code_on_disk.unwrap_or(OnDisk::All);
+    if kept == OnDisk::Nothing || !settings.machine_code.unwrap_or(true) || !has_sandbox() {
+        let _ = std::fs::remove_dir_all(folder);
+        return;
+    }
+    // An update can replace the program while it runs: then this is that of the new one, and the code
+    // of this one is thrown away at the next start.
+    let program = std::env::current_exe().and_then(std::fs::metadata);
+    let Some(target) = js::machine_code_target() else {
+        let _ = std::fs::remove_dir_all(folder);
+        return;
+    };
+    let build = format!(
+        "{} {} {:?} {target}",
+        env!("SANDERLING_SOURCE_MARK"),
+        env!("CARGO_PKG_VERSION"),
+        program.ok().map(|file| (file.len(), file.modified().ok())),
+    );
+    let options = servo::MachineCodeOnDisk {
+        folder,
+        build: build.into_bytes(),
+        budget: settings.machine_code_megabytes.unwrap_or(128) << 20,
+        is_choosy: kept == OnDisk::Choosy,
+    };
+    if let Err(error) = servo::keep_machine_code_on_disk(options) {
+        eprintln!("sanderling: could not keep machine code: {error}");
+    }
 }
 
 /// Whether pages run in processes of their own, away from everything else. `SANDERLING_PROCESSES`
@@ -3498,15 +3885,18 @@ pub fn has_sandbox() -> bool {
         && chosen().unwrap_or_else(sandbox_by_default)
 }
 
-/// Whether pages run in the sandbox if the user has not chosen. mi-os has none yet, and without
-/// this no page would open there. The settings say so.
+/// Whether pages run in the sandbox if the user has not chosen. Some versions of mi-os do not have
+/// all that it needs, and without this no page would open there. The settings say so.
 pub fn sandbox_by_default() -> bool {
-    !is_mi_os()
+    #[cfg(windows)]
+    return !is_mi_os() || sanderling_sandbox::works();
+    #[cfg(not(windows))]
+    true
 }
 
 fn is_mi_os() -> bool {
     #[cfg(windows)]
-    return !sanderling_sandbox::has_containers();
+    return sanderling_sandbox::is_mi_os();
     #[cfg(not(windows))]
     false
 }
@@ -3525,7 +3915,7 @@ fn overlay<'a>(overlays: &'a mut [Overlay], tabs: &Tabs) -> Option<&'a mut Overl
     overlays
         .iter_mut()
         .rev()
-        .find(|overlay| [page, panel].contains(&Some(overlay.page)))
+        .find(|overlay| overlay.page == page || overlay.page.is_some() && overlay.page == panel)
 }
 
 /// Whether a key pastes into a text box.
@@ -3745,63 +4135,6 @@ fn digit(physical_key: PhysicalKey) -> Option<usize> {
     })
 }
 
-/// What the engine can do, for every kind of window.
-pub fn preferences(has_webgl: bool) -> Preferences {
-    // Parts of the style engine that Servo has no preferences for.
-    stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
-    // Pages hide the parts of sliders with it.
-    stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
-    Preferences {
-        // Servo has this switched off. The engine folder has what it lacks.
-        dom_indexeddb_enabled: true,
-        // Many sites and extensions use these. Servo has them, but still switched off.
-        dom_adoptedstylesheet_enabled: true,
-        dom_async_clipboard_enabled: true,
-        dom_composition_event_enabled: true,
-        // For text boxes with formatted text, which most chats have.
-        // For uploading folders.
-        dom_entries_api_enabled: true,
-        dom_exec_command_enabled: true,
-        dom_fontface_enabled: true,
-        dom_intersection_observer_enabled: true,
-        dom_permissions_enabled: true,
-        dom_storage_manager_api_enabled: true,
-        dom_offscreen_canvas_enabled: true,
-        dom_visual_viewport_enabled: true,
-        // `Element.animate()`.
-        dom_web_animations_enabled: true,
-        dom_webgl2_enabled: has_webgl,
-        // Its name is from Servo's tests. A page that asks for WebGL gets null.
-        webgl_testing_context_creation_error: !has_webgl,
-        layout_css_aspect_ratio_enabled: true,
-        // Include the script thread in Stylo's pool. Keep Servo's three participants
-        // on smaller machines and leave room for painting and script compilation.
-        layout_threads: std::thread::available_parallelism()
-            .map_or(3, |cpus| (cpus.get() / 2).clamp(3, 6) as u64),
-        layout_css_container_queries_enabled: true,
-        layout_css_backdrop_filter_enabled: true,
-        // Without this, bold text in a variable font is as thin as the rest.
-        layout_css_font_variations_enabled: true,
-        layout_css_webkit_text_fill_color_enabled: true,
-        user_agent: sanderling::identity::user_agent(),
-        // The page before stays in memory for the back button, for `KEEP_LEFT_PAGES_FOR`. Others
-        // are loaded again, mostly from the cache.
-        session_history_max_length: 1,
-        ..Preferences::default()
-    }
-}
-
 /// Loads the given folders and, if `installed`, those that the user has added.
 fn load_extensions(folders: &[PathBuf], installed: bool) -> Result<Extensions, Box<dyn Error>> {
     let language = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
@@ -3871,7 +4204,42 @@ mod tests {
         assert_eq!(next_zoom(1.0, Some(true)), 1.1);
         assert_eq!(next_zoom(1.1, Some(false)), 1.0);
         assert_eq!(next_zoom(0.67, Some(true)), 0.75);
-        assert_eq!(next_zoom(4.0, Some(true)), 4.0);
+        assert_eq!(next_zoom(4.0, Some(true)), 5.0);
+        assert_eq!(next_zoom(5.0, Some(true)), 5.0);
         assert_eq!(next_zoom(2.5, None), 1.0);
+    }
+}
+
+/// The history, for extensions.
+struct Past(Rc<RefCell<History>>);
+
+impl sanderling::extensions::Past for Past {
+    fn favorites(&self, count: usize) -> Vec<(String, String)> {
+        let pages = self.0.borrow().favorites(count).into_iter();
+        pages.map(|page| (page.url, page.title)).collect()
+    }
+
+    fn clear(&self, last: Option<Duration>) {
+        self.0.borrow_mut().clear(last);
+    }
+
+    fn find(&self, query: PastQuery, answer: Sender<Vec<Visited>>) {
+        self.0.borrow().find(query, answer);
+    }
+
+    fn visits(&self, url: &str, answer: Sender<Vec<i64>>) {
+        self.0.borrow().find_visits(url, answer);
+    }
+
+    fn add(&self, url: &Url) {
+        self.0.borrow_mut().visit(url, "", "", false);
+    }
+
+    fn forget(&self, url: &str) {
+        self.0.borrow_mut().forget(url);
+    }
+
+    fn forget_between(&self, from: i64, to: i64) {
+        self.0.borrow_mut().forget_between(from, to);
     }
 }

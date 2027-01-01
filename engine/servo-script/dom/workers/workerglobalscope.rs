@@ -23,13 +23,13 @@ use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use js::context::JSContext;
 #[cfg(feature = "devtools")]
 use js::conversions::ToJSValConvertible;
-use js::jsapi::{GCReason, Heap, JSContext as RawJSContext, Value};
+use js::jsapi::{GCReason, Heap, JSContext as RawJSContext, JSGCParamKey, Value};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::JS_GC;
+use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
 use net_traits::cookie_context::FramePlace;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
 };
@@ -92,6 +92,7 @@ use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -164,6 +165,7 @@ pub(crate) fn prepare_workerscope_init(
         pipeline_id: global.pipeline_id(),
         origin: global.origin().immutable().clone(),
         frame_place: global.frame_place(),
+        privacy_control: global.privacy_control(),
         inherited_secure_context: Some(global.is_secure_context()),
         inherited_upgrade_insecure_navigations_set: global
             .upgrade_insecure_navigations_set()
@@ -240,7 +242,7 @@ impl FetchResponseListener for ScriptFetchContext {
 
         // The processResponseConsumeBody steps defined inside
         // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
-        scope.process_response_for_workerscope(&metadata, &self.policy_container);
+        let may_run = scope.process_response_for_workerscope(&metadata, &self.policy_container);
 
         // The processResponseConsumeBody steps defined inside
         // [fetch a classic worker script](https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-script)
@@ -248,7 +250,7 @@ impl FetchResponseListener for ScriptFetchContext {
         // Step 1 Set response to response's unsafe response. Done in process_response
 
         // Step 2 If any of the following are true: bodyBytes is null or failure; or response's status is not an ok status,
-        if !metadata.status.is_success() {
+        if !may_run || !metadata.status.is_success() {
             // then run onComplete given null, and abort these steps.
             scope.on_complete(cx, None);
             return;
@@ -331,8 +333,10 @@ pub(crate) struct WorkerGlobalScope {
     #[conditional_malloc_size_of]
     closing: Arc<AtomicBool>,
     execution_ready: AtomicBool,
-    /// Added for Sanderling: whether tasks have run since garbage was last collected.
-    may_have_garbage: Cell<bool>,
+    /// Added for Sanderling: when the first task ran since garbage was last collected.
+    garbage_since: Cell<Option<Instant>>,
+    /// Added for Sanderling: how many bytes the heap had after that.
+    heap_without_garbage: Cell<u32>,
     /// Added for Sanderling: when garbage may be collected again.
     next_collection: Cell<Option<Instant>>,
     #[ignore_malloc_size_of = "Defined in js"]
@@ -378,6 +382,9 @@ pub(crate) struct WorkerGlobalScope {
     #[no_trace]
     frame_place: Option<FramePlace>,
 
+    /// Added for Sanderling: whether the page of this worker sends Global Privacy Control.
+    privacy_control: bool,
+
     /// <https://w3c.github.io/reporting/#windoworworkerglobalscope-registered-reporting-observer-list>
     reporting_observer_list: DomRefCell<Vec<Dom<ReportingObserver>>>,
 
@@ -420,6 +427,13 @@ pub(crate) struct WorkerGlobalScope {
 
     /// Whether the network is considered to be online as reported by the embedder.
     online: Cell<bool>,
+}
+
+/// Added for Sanderling: how many bytes the garbage collector looks after.
+#[expect(unsafe_code)]
+fn heap_size(cx: &JSContext) -> u32 {
+    // SAFETY: This only reads a number.
+    unsafe { JS_GetGCParameter(cx, JSGCParamKey::JSGC_BYTES) }
 }
 
 impl WorkerGlobalScope {
@@ -467,7 +481,8 @@ impl WorkerGlobalScope {
             worker_type,
             worker_url: DomRefCell::new(worker_url),
             closing: closing.clone(),
-            may_have_garbage: Default::default(),
+            garbage_since: Default::default(),
+            heap_without_garbage: Default::default(),
             next_collection: Default::default(),
             execution_ready: AtomicBool::new(false),
             runtime: DomRefCell::new(Some(runtime)),
@@ -486,6 +501,7 @@ impl WorkerGlobalScope {
             timers: Default::default(),
             insecure_requests_policy,
             frame_place: init.frame_place,
+            privacy_control: init.privacy_control,
             trusted_types: Default::default(),
             reporting_observer_list: Default::default(),
             report_list: Default::default(),
@@ -540,6 +556,11 @@ impl WorkerGlobalScope {
         self.frame_place.as_ref()
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn privacy_control(&self) -> bool {
+        self.privacy_control
+    }
+
     /// Returns a policy value that should be used by fetches initiated by this worker.
     pub(crate) fn insecure_requests_policy(&self) -> InsecureRequestsPolicy {
         self.insecure_requests_policy
@@ -576,18 +597,28 @@ impl WorkerGlobalScope {
 
     /// Added for Sanderling: tasks have run, so there may be garbage.
     pub(crate) fn note_garbage(&self) {
-        self.may_have_garbage.set(true);
+        if self.garbage_since.get().is_none() {
+            self.garbage_since.set(Some(Instant::now()));
+        }
     }
 
     /// Added for Sanderling: how long the worker has to be idle until garbage is collected.
     /// `None` when there is none.
-    pub(crate) fn time_until_collection(&self) -> Option<Duration> {
+    pub(crate) fn time_until_collection(&self, cx: &JSContext) -> Option<Duration> {
         const IDLE: Duration = Duration::from_secs(1);
-        self.may_have_garbage.get().then(|| {
-            self.next_collection.get().map_or(IDLE, |next| {
-                next.saturating_duration_since(Instant::now()).max(IDLE)
-            })
-        })
+        /// Some workers have a little to do many times each second, for as long as the page is
+        /// open.
+        const LONGEST: Duration = Duration::from_secs(10);
+        const MUCH: u32 = 16 << 20;
+        let since = self.garbage_since.get()?;
+        let is_overdue = since.elapsed() >= LONGEST && {
+            let kept = self.heap_without_garbage.get();
+            heap_size(cx) >= kept.saturating_add(MUCH.max(kept / 2))
+        };
+        let idle = if is_overdue { Duration::ZERO } else { IDLE };
+        Some(self.next_collection.get().map_or(idle, |next| {
+            next.saturating_duration_since(Instant::now()).max(idle)
+        }))
     }
 
     /// Added for Sanderling: workers often wait for the page after a burst of work. The JavaScript
@@ -599,7 +630,8 @@ impl WorkerGlobalScope {
         // SAFETY: This runs between tasks, as `ScriptThread::collect_garbage` does.
         unsafe { JS_GC(cx, GCReason::API) };
         servo_allocator::release_memory();
-        self.may_have_garbage.set(false);
+        self.garbage_since.set(None);
+        self.heap_without_garbage.set(heap_size(cx));
         // Spend at most a fiftieth of the time on this.
         let wait = COLLECT_AFTER.max(start.elapsed() * 50);
         self.next_collection.set(Some(Instant::now() + wait));
@@ -651,6 +683,11 @@ impl WorkerGlobalScope {
         self.policy_container.borrow()
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn set_policy_container(&self, policy_container: PolicyContainer) {
+        *self.policy_container.borrow_mut() = Arc::new(policy_container);
+    }
+
     pub(crate) fn set_csp_list(&self, csp_list: Option<CspList>) {
         Arc::make_mut(&mut *self.policy_container.borrow_mut()).set_csp_list(csp_list);
     }
@@ -658,6 +695,24 @@ impl WorkerGlobalScope {
     pub(crate) fn set_referrer_policy(&self, referrer_policy: ReferrerPolicy) {
         Arc::make_mut(&mut *self.policy_container.borrow_mut())
             .set_referrer_policy(referrer_policy);
+    }
+
+    /// Added for Sanderling.
+    pub(crate) fn set_embedder_policy(&self, embedder_policy: EmbedderPolicy) {
+        Arc::make_mut(&mut *self.policy_container.borrow_mut()).embedder_policy = embedder_policy;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#check-a-global-object's-embedder-policy>
+    ///
+    /// Added for Sanderling.
+    fn fits_embedder_policy_of_owner(&self, owner: &PolicyContainer) -> bool {
+        // Step 1. If workerGlobalScope is not a DedicatedWorkerGlobalScope object, then return true.
+        // Step 5. If ownerPolicy's value is compatible with cross-origin isolation and policy's
+        // value is not, then return false.
+        // Step 6. Return true.
+        !self.is::<DedicatedWorkerGlobalScope>() ||
+            !owner.embedder_policy.value.is_compatible_with_isolation() ||
+            (self.policy_container.borrow().embedder_policy.value).is_compatible_with_isolation()
     }
 
     pub(crate) fn append_reporting_observer(&self, reporting_observer: &ReportingObserver) {
@@ -735,10 +790,18 @@ impl WorkerGlobalScope {
             // blob URL entry's environment's policy container.
             self.set_csp_list(parent_policy_container.csp_list.clone());
             self.set_referrer_policy(parent_policy_container.get_referrer_policy());
+            self.set_embedder_policy(parent_policy_container.embedder_policy.clone());
             return;
         }
         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
         self.set_csp_list(parse_csp_list_from_metadata(&metadata.headers));
+        // Step 4. If environment is non-null, then set result's embedder policy to the result of
+        // obtaining an embedder policy given response and environment.
+        let embedder_policy = metadata
+            .headers
+            .as_ref()
+            .map(|headers| EmbedderPolicy::from_response(&metadata.final_url, headers));
+        self.set_embedder_policy(embedder_policy.unwrap_or_default());
         // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy`
         // header given response. [REFERRERPOLICY]
         let referrer_policy = metadata
@@ -763,6 +826,8 @@ impl WorkerGlobalScope {
                     dedicated.forward_simple_error_at_worker();
                 } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
                     shared.forward_simple_error_at_worker();
+                } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+                    service_worker.script_has_run(false);
                 }
 
                 // TODO Step 1.2. Run the environment discarding steps for inside settings.
@@ -786,20 +851,21 @@ impl WorkerGlobalScope {
             define_all_exposed_interfaces(cx, self.upcast());
             // Step 9. Set inside settings's execution ready flag.
             self.execution_ready.store(true, Ordering::Relaxed);
-            match script {
-                Script::Classic(script) => {
-                    _ = self.globalscope.run_a_classic_script(
+            let is_fine = match script {
+                Script::Classic(script) => self
+                    .globalscope
+                    .run_a_classic_script(
                         cx,
                         script,
                         RethrowErrors::No,
                         None, // return_value
-                    );
-                },
+                    )
+                    .is_ok(),
                 Script::Module(module_tree) => {
-                    self.globalscope.run_a_module_script(cx, module_tree, false);
+                    self.globalscope.run_a_module_script(cx, module_tree, false)
                 },
                 _ => unreachable!(),
-            }
+            };
             if let Some(dedicated) = self.downcast::<DedicatedWorkerGlobalScope>() {
                 dedicated.fire_queued_messages(cx);
             } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
@@ -808,17 +874,27 @@ impl WorkerGlobalScope {
                 // Step 13. If the initial Connect arrived before execution-ready,
                 // queue the global task to fire its connect event now.
                 shared.fire_pending_connect(cx);
+            } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+                // <https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm>
+                service_worker.script_has_run(is_fine);
             }
         }
     }
 
     // The processResponseConsumeBody steps defined inside
     // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
+    /// Changed for Sanderling: returns whether the worker may run.
+    #[must_use]
     pub(crate) fn process_response_for_workerscope(
         &self,
         metadata: &Metadata,
         policy_container: &PolicyContainer,
-    ) {
+    ) -> bool {
+        // The browser has given a service worker its address and its policies already.
+        if self.is::<ServiceWorkerGlobalScope>() {
+            return true;
+        }
+
         // Step 1. Set worker global scope's url to response's url.
         self.set_url(metadata.final_url.clone());
 
@@ -832,6 +908,10 @@ impl WorkerGlobalScope {
             &metadata.final_url,
             &metadata.headers,
         ));
+
+        // Step 5. If the result of checking a global object's embedder policy with worker global
+        // scope, outside settings, and response is false, then set response to a network error.
+        self.fits_embedder_policy_of_owner(policy_container)
     }
 
     pub(crate) fn origin(&self) -> MutableOrigin {
@@ -1198,7 +1278,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
     fn CrossOriginIsolated(&self) -> bool {
-        false
+        script_bindings::shared_memory::is_isolated(&self.upcast::<GlobalScope>().origin())
     }
 
     /// <https://w3c.github.io/webappsec-secure-contexts/#dom-windoworworkerglobalscope-issecurecontext>

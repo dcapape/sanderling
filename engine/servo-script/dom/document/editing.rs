@@ -493,6 +493,18 @@ impl Document {
         let Some(host) = self.selected_editing_host() else {
             return false;
         };
+        // The caret can still be in there while something else has the focus, and the keys are for
+        // that.
+        let is_focus_elsewhere = self
+            .focus_handler()
+            .focused_area()
+            .element()
+            .is_some_and(|focused| {
+                !host.is_shadow_including_inclusive_ancestor_of(focused.upcast())
+            });
+        if is_focus_elsewhere {
+            return false;
+        }
         let is_plain = host
             .downcast::<HTMLElement>()
             .is_some_and(|host| host.ContentEditable().str() == "plaintext-only");
@@ -944,7 +956,8 @@ impl EditingContext {
             // hidden the event target. So we should re-check the layout and see if
             // the node is still being rendered before performing an editing action
             // on it.
-            node.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
+            // Sanderling: `is_being_rendered_or_delegates_rendering` inspects layout boxes.
+            node.owner_window().layout_reflow(cx, QueryMsg::BoxTreeQuery);
             if !node.is_being_rendered_or_delegates_rendering(None) {
                 return false;
             }
@@ -1118,7 +1131,8 @@ pub(crate) fn editing_action_from_keyboard_event(
         })
         .optional_shortcut(cfg!(target_os = "macos"), Modifiers::CONTROL, 'E', || {
             Some(EditingAction::MoveCursor(
-                EditingDirection::Backward,
+                // Changed for Sanderling: Servo went to the start.
+                EditingDirection::Forward,
                 EditingMotion::LineStartOrEnd,
                 update_selection,
             ))
@@ -1184,6 +1198,31 @@ pub(crate) fn editing_action_from_keyboard_event(
                 update_selection,
             ))
         })
+        // Added for Sanderling: the keys for this on a Mac, whose keyboards often have no Home.
+        .optional_shortcut(
+            cfg!(target_os = "macos"),
+            Modifiers::META,
+            Key::Named(NamedKey::ArrowUp),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Backward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            cfg!(target_os = "macos"),
+            Modifiers::META,
+            Key::Named(NamedKey::ArrowDown),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Forward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
         .shortcut(ALT_OR_CONTROL, Key::Named(NamedKey::Backspace), || {
             Some(EditingAction::Backspace(EditingMotion::Word))
         })

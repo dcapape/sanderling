@@ -60,16 +60,16 @@ impl MixedMessage {
     pub(crate) fn pipeline_id(&self) -> Option<PipelineId> {
         match self {
             MixedMessage::FromConstellation(inner_msg) => match inner_msg {
-                ScriptThreadMessage::UpdateServiceWorkerState { pipeline_id, .. } => {
-                    Some(*pipeline_id)
-                },
+                ScriptThreadMessage::RunServiceWorker(..) => None,
                 ScriptThreadMessage::StopDelayingLoadEventsMode(id) => Some(*id),
                 ScriptThreadMessage::SpawnPipeline(new_pipeline_info) => new_pipeline_info
                     .parent_info
                     .or(Some(new_pipeline_info.new_pipeline_id)),
                 ScriptThreadMessage::Resize(id, ..) => Some(*id),
                 ScriptThreadMessage::UpdateWebViewState(..) => None,
+                ScriptThreadMessage::SetWindowIsElsewhere(..) => None,
                 ScriptThreadMessage::ResizeInactive(id, ..) => Some(*id),
+                ScriptThreadMessage::PaintAgain(id) => Some(*id),
                 ScriptThreadMessage::UnloadDocument(id) => Some(*id),
                 ScriptThreadMessage::ExitPipeline(_webview_id, id, ..) => Some(*id),
                 ScriptThreadMessage::ExitScriptThread => None,
@@ -80,10 +80,14 @@ impl MixedMessage {
                 ScriptThreadMessage::GetDocumentOriginDetails(id, _) => Some(*id),
                 ScriptThreadMessage::SetDocumentActivity(id, ..) => Some(*id),
                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
+                ScriptThreadMessage::SetHidden(id, ..) => Some(*id),
                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
+                ScriptThreadMessage::LeaveForOther(id, ..) => Some(*id),
                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
                 ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
+                ScriptThreadMessage::LeavesByTraversal(id, ..) => Some(*id),
+                ScriptThreadMessage::NavigationEntriesLost(id) => Some(*id),
                 ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
 
                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
@@ -132,6 +136,7 @@ impl MixedMessage {
                 MainThreadScriptMsg::WorkletLoaded(pipeline_id) => Some(*pipeline_id),
                 MainThreadScriptMsg::RegisterPaintWorklet { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::Inactive => None,
+                MainThreadScriptMsg::ShowWaitingPages => None,
                 MainThreadScriptMsg::WakeUp => None,
                 MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
                     control_id,
@@ -176,6 +181,8 @@ pub(crate) enum MainThreadScriptMsg {
     },
     /// A task related to a not fully-active document has been throttled.
     Inactive,
+    /// Added for Sanderling: pages that waited for a view transition may be shown.
+    ShowWaitingPages,
     /// Wake-up call from the task queue.
     WakeUp,
     /// The `FileManagerThread` has finished selecting files is forwarding the response to

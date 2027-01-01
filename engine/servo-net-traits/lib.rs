@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
+use std::ops::Deref;
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
@@ -33,10 +34,10 @@ use serde_with::{FromInto, serde_as};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
-    SendResult,
+    GenericSharedMemory, SendResult,
 };
 use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, WebViewId};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 use uuid::Uuid;
 
 use crate::response::RedirectTaint;
@@ -50,8 +51,8 @@ use crate::fetch::headers::determine_nosniff;
 use crate::filemanager_thread::FileManagerThreadMsg;
 use crate::http_status::HttpStatus;
 use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
-use crate::request::{Request, RequestBuilder};
-use crate::response::{Response, ResponseInit};
+use crate::request::{Destination, Request, RequestBuilder, RequestMode, ResponseTainting};
+use crate::response::{Response, ResponseInit, ResponseType};
 
 pub mod blob_url_store;
 pub mod cookie_context;
@@ -62,6 +63,8 @@ pub mod http_status;
 pub mod image_cache;
 pub mod mime_classifier;
 pub mod doubted_sites;
+pub mod opener_policy;
+pub mod page_policies;
 pub mod page_redirects;
 pub mod playback_sites;
 pub mod policy_container;
@@ -70,7 +73,9 @@ pub mod quality;
 pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
+pub mod service_workers;
 pub mod sites;
+pub mod structured_token;
 pub use resource_fetch_timing::{
     RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
@@ -93,41 +98,6 @@ pub enum LoadContext {
     Font,
     TextTrack,
     CacheManifest,
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct CustomResponse {
-    #[serde(
-        deserialize_with = "::hyper_serde::deserialize",
-        serialize_with = "::hyper_serde::serialize"
-    )]
-    pub headers: HeaderMap,
-    #[serde(
-        deserialize_with = "::hyper_serde::deserialize",
-        serialize_with = "::hyper_serde::serialize"
-    )]
-    pub raw_status: (StatusCode, String),
-    pub body: Vec<u8>,
-}
-
-impl CustomResponse {
-    pub fn new(
-        headers: HeaderMap,
-        raw_status: (StatusCode, String),
-        body: Vec<u8>,
-    ) -> CustomResponse {
-        CustomResponse {
-            headers,
-            raw_status,
-            body,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct CustomResponseMediator {
-    pub response_chan: GenericCallback<Option<CustomResponse>>,
-    pub load_url: ServoUrl,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)
@@ -268,6 +238,68 @@ impl From<ReferrerPolicy> for ReferrerPolicyHeader {
     }
 }
 
+/// Sanderling: a part of a response. A long one goes to a page's process in shared memory of its own, so
+/// that it is not written into the channel and read from it again.
+#[derive(Clone, Deserialize, Serialize)]
+pub enum ResponseChunk {
+    Inline(Bytes),
+    Shared(GenericSharedMemory),
+}
+
+const SHARED_RESPONSE_CHUNK_THRESHOLD: usize = 16 * 1024;
+
+impl ResponseChunk {
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        if bytes.len() >= SHARED_RESPONSE_CHUNK_THRESHOLD && generic_channel::use_ipc() {
+            Self::Shared(GenericSharedMemory::from_bytes(&bytes))
+        } else {
+            Self::Inline(bytes)
+        }
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() >= SHARED_RESPONSE_CHUNK_THRESHOLD && generic_channel::use_ipc() {
+            Self::Shared(GenericSharedMemory::from_bytes(bytes))
+        } else {
+            Self::Inline(Bytes::copy_from_slice(bytes))
+        }
+    }
+
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(memory) => Bytes::from_owner(memory),
+        }
+    }
+}
+
+impl Debug for ResponseChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline(bytes) => f.debug_tuple("Inline").field(&bytes.len()).finish(),
+            Self::Shared(memory) => f.debug_tuple("Shared").field(&memory.len()).finish(),
+        }
+    }
+}
+
+impl Deref for ResponseChunk {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(memory) => memory,
+        }
+    }
+}
+
+impl From<Bytes> for ResponseChunk {
+    fn from(bytes: Bytes) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
 // FIXME: https://github.com/servo/servo/issues/34591
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize, Serialize)]
@@ -276,7 +308,7 @@ pub enum FetchResponseMsg {
     ProcessRequestBody(RequestId),
     // todo: send more info about the response (or perhaps the entire Response)
     ProcessResponse(RequestId, Result<FetchMetadata, NetworkError>),
-    ProcessResponseChunk(RequestId, Bytes),
+    ProcessResponseChunk(RequestId, ResponseChunk),
     ProcessResponseEOF(RequestId, Result<(), NetworkError>, ResourceFetchTiming),
     ProcessCspViolations(RequestId, Vec<csp::Violation>),
     ProcessContentLength(RequestId, usize),
@@ -308,6 +340,11 @@ pub trait FetchTaskTarget {
 
     /// Fired when a chunk of response content is received
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes);
+
+    /// Sanderling: the same without another copy, for a response that is there already.
+    fn process_response_chunk_slice(&mut self, request: &Request, chunk: &[u8]) {
+        self.process_response_chunk(request, Bytes::copy_from_slice(chunk));
+    }
 
     /// <https://fetch.spec.whatwg.org/#process-response-end-of-file>
     ///
@@ -344,8 +381,15 @@ impl From<Metadata> for ExposedMetadata {
 pub enum FilteredMetadata {
     Basic(ExposedMetadata),
     Cors(ExposedMetadata),
-    Opaque,
-    OpaqueRedirect(ServoUrl),
+    /// Sanderling: `held` is what the browser keeps the answer as, if it does. A service worker can
+    /// pass it on with that.
+    Opaque {
+        held: Option<service_workers::HeldId>,
+    },
+    OpaqueRedirect {
+        url: ServoUrl,
+        held: Option<service_workers::HeldId>,
+    },
 }
 
 impl From<FetchMetadata> for Metadata {
@@ -382,7 +426,7 @@ impl FetchMetadata {
         if let Self::Filtered { filtered, .. } = self {
             match filtered {
                 FilteredMetadata::Basic(_) | FilteredMetadata::Cors(_) => CorsStatus::Safe,
-                FilteredMetadata::Opaque | FilteredMetadata::OpaqueRedirect(_) => {
+                FilteredMetadata::Opaque { .. } | FilteredMetadata::OpaqueRedirect { .. } => {
                     CorsStatus::Unsafe
                 },
             }
@@ -392,23 +436,92 @@ impl FetchMetadata {
     }
 }
 
+/// Added for Sanderling: whether `fetch()` has asked for this, or something else that shows no answer.
+/// Pictures, scripts and so on have a destination.
+fn is_from_script(request: &Request) -> bool {
+    request.destination == Destination::None &&
+        request.pipeline_id.is_some() &&
+        !request.synchronous &&
+        matches!(
+            request.mode,
+            RequestMode::NoCors | RequestMode::SameOrigin | RequestMode::CorsMode
+        )
+}
+
+/// Added for Sanderling: whether the page may not read the answer, and does not need it for
+/// anything else than to put it into a cache or to hand it on. Then the browser keeps it.
+fn is_only_held(request: &Request, response: &Response) -> bool {
+    is_from_script(request) &&
+        matches!(
+            response.response_type,
+            ResponseType::Opaque | ResponseType::OpaqueRedirect
+        )
+}
+
+/// Leaves only a name for the answer.
+fn keep_answer(
+    request: &Request,
+    response: &Response,
+    metadata: &mut Result<FetchMetadata, NetworkError>,
+) {
+    let Some(page) = request.pipeline_id else {
+        return;
+    };
+    let Ok(FetchMetadata::Filtered { filtered, unsafe_ }) = metadata else {
+        return;
+    };
+    let id = service_workers::hold(page, response.clone());
+    let url = match filtered {
+        FilteredMetadata::Opaque { held } => {
+            *held = id;
+            request.url()
+        },
+        FilteredMetadata::OpaqueRedirect { url, held } => {
+            *held = id;
+            url.clone()
+        },
+        _ => return,
+    };
+    *unsafe_ = Metadata::default(url);
+}
+
 impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
     fn process_request_body(&mut self, request: &Request) {
         let _ = self.send(FetchResponseMsg::ProcessRequestBody(request.id));
     }
 
     fn process_response(&mut self, request: &Request, response: &Response) {
-        let _ = self.send(FetchResponseMsg::ProcessResponse(
-            request.id,
-            response.metadata(),
-        ));
+        let mut metadata = response.metadata();
+        if is_only_held(request, response) {
+            keep_answer(request, response, &mut metadata);
+        }
+        let _ = self.send(FetchResponseMsg::ProcessResponse(request.id, metadata));
     }
 
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes) {
-        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(request.id, chunk));
+        if request.response_tainting == ResponseTainting::Opaque && is_from_script(request) {
+            return service_workers::note_held_growth();
+        }
+        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(
+            request.id,
+            ResponseChunk::from_bytes(chunk),
+        ));
+    }
+
+    fn process_response_chunk_slice(&mut self, request: &Request, chunk: &[u8]) {
+        if request.response_tainting == ResponseTainting::Opaque && is_from_script(request) {
+            return service_workers::note_held_growth();
+        }
+        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(
+            request.id,
+            ResponseChunk::from_slice(chunk),
+        ));
     }
 
     fn process_response_eof(&mut self, request: &Request, response: &Response) {
+        if is_only_held(request, response) {
+            service_workers::note_held_growth();
+        }
         let result = response
             .get_network_error()
             .map_or_else(|| Ok(()), |network_error| Err(network_error.clone()));
@@ -659,6 +772,14 @@ impl ResourceThreads {
         let _ = receiver.recv();
     }
 
+    /// Sanderling: deletes the cookies of the site of `url`, or only those with this name.
+    pub fn delete_cookies_for_url(&self, url: ServoUrl, name: Option<String>) {
+        let _ = self.core_thread.send(match name {
+            Some(name) => CoreResourceMsg::DeleteCookie(url, name),
+            None => CoreResourceMsg::DeleteCookies(Some(url), None),
+        });
+    }
+
     pub fn cookies_for_url(&self, url: ServoUrl, source: CookieSource) -> Vec<Cookie<'static>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
@@ -893,8 +1014,11 @@ pub enum CoreResourceMsg {
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
     /// Clear the network cache.
     ClearCache(Option<GenericSender<()>>),
-    /// Send the service worker network mediator for an origin to CoreResourceThread
-    NetworkMediator(GenericSender<CustomResponseMediator>, ImmutableOrigin),
+    /// Added for Sanderling: the browser wants the script of a service worker. No page can ask this.
+    LoadServiceWorkerScript(
+        Box<service_workers::ScriptQuestion>,
+        GenericCallback<Result<service_workers::StoredScript, service_workers::ScriptFailure>>,
+    ),
     /// Message forwarded to file manager's handler
     ToFileManager(FileManagerThreadMsg),
     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
@@ -1059,6 +1183,8 @@ impl FetchThread {
                     active_fetch.get_mut()(fetch_response_msg);
                     if fetch_finished {
                         let _ = active_fetch.remove();
+                        // The page has been told by now.
+                        forget_awaited_fetch(request_id);
                     }
                 },
                 Ok(ToFetchThreadMessage::Cancel {
@@ -1069,6 +1195,7 @@ impl FetchThread {
                     if forget {
                         for request_id in &request_ids {
                             self.active_fetches.remove(request_id);
+                            forget_awaited_fetch(*request_id);
                         }
                     }
 
@@ -1133,6 +1260,38 @@ struct FetchThreadHandle {
 
 static FETCH_THREAD: OnceLock<FetchThreadHandle> = OnceLock::new();
 
+/// Sanderling: the frames, scripts, stylesheets and answers to scripts that the pages of this process
+/// have asked for and not got yet. Agents wait for those. This is noted here and not asked of the
+/// network, as it takes a while until that knows of a request, and until a page has its answer.
+static AWAITED_FETCHES: std::sync::Mutex<AwaitedFetches> =
+    std::sync::Mutex::new(AwaitedFetches { asked: 0, running: Vec::new() });
+
+struct AwaitedFetches {
+    /// How many there have been.
+    asked: u64,
+    running: Vec<(RequestId, Option<WebViewId>, std::time::Instant)>,
+}
+
+fn awaited_fetches() -> std::sync::MutexGuard<'static, AwaitedFetches> {
+    AWAITED_FETCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Sanderling: how much this process has asked for so far, and how much of what a tab has asked for
+/// is on its way for less than `limit`. See [`AWAITED_FETCHES`].
+pub fn count_awaited_fetches(webview: WebViewId, limit: std::time::Duration) -> (u64, usize) {
+    let fetches = awaited_fetches();
+    let running = fetches.running.iter().filter(|(_, owner, since)| {
+        owner.is_none_or(|owner| owner == webview) && since.elapsed() < limit
+    });
+    (fetches.asked, running.count())
+}
+
+fn forget_awaited_fetch(id: RequestId) {
+    awaited_fetches().running.retain(|(running, ..)| *running != id);
+}
+
 /// Instruct the fetch thread to start a new asynchronous fetch request.
 pub fn fetch_async(
     core_resource_thread: &CoreResourceThread,
@@ -1140,6 +1299,24 @@ pub fn fetch_async(
     response_init: Option<ResponseInit>,
     callback: BoxedFetchCallback,
 ) {
+    use request::Destination;
+    if matches!(
+        request.destination,
+        Destination::None |
+            Destination::Frame |
+            Destination::IFrame |
+            Destination::Script |
+            Destination::Style
+    ) {
+        let mut fetches = awaited_fetches();
+        // A redirect goes on with the same one.
+        if !fetches.running.iter().any(|(id, ..)| *id == request.id) {
+            fetches.asked += 1;
+            fetches
+                .running
+                .push((request.id, request.target_webview_id, std::time::Instant::now()));
+        }
+    }
     FetchThread::fetch_async(core_resource_thread, request, response_init, callback);
 }
 
@@ -1201,6 +1378,8 @@ pub struct Metadata {
     pub tls_security_info: Option<TlsSecurityInfo>,
     /// Redirect taint of response
     pub redirect_taint: RedirectTaint,
+    /// Sanderling: whether this is for a page that is isolated, see [`page_policies::settle`].
+    pub is_isolated: bool,
 }
 
 impl Metadata {
@@ -1219,6 +1398,7 @@ impl Metadata {
             redirected: false,
             tls_security_info: None,
             redirect_taint: Default::default(),
+            is_isolated: false,
         }
     }
 
@@ -1229,10 +1409,13 @@ impl Metadata {
         }
 
         if let Some(mime) = content_type {
-            self.headers
-                .as_mut()
-                .unwrap()
-                .typed_insert(ContentType::from(mime.clone()));
+            // Sanderling: a server can send parameters that are not allowed in headers.
+            if let Ok(value) = HeaderValue::from_bytes(mime.as_ref().as_bytes()) {
+                self.headers
+                    .as_mut()
+                    .unwrap()
+                    .insert(header::CONTENT_TYPE, value);
+            }
             if let Some(charset) = mime.get_param(mime::CHARSET) {
                 self.charset = Some(charset.to_string());
             }
@@ -1427,15 +1610,23 @@ impl NetworkError {
     }
 
     pub fn from_hyper_error(error: &HyperError, certificate: Option<CertificateDer>) -> Self {
+        Self::from_error_texts(&format!("{error:?}"), error.to_string(), certificate)
+    }
+
+    /// Sanderling: the same for an error in another process. `details` has all that has led to it.
+    pub fn from_error_texts(
+        details: &str,
+        text: String,
+        certificate: Option<CertificateDer>,
+    ) -> Self {
         // Changed for Sanderling: people see this text.
         match certificate {
             Some(certificate) => NetworkError::SslValidation(
-                explain_certificate(&format!("{error:?}")).into(),
+                explain_certificate(details).into(),
                 certificate.to_vec(),
             ),
             _ => NetworkError::HttpError(
-                explain_connection(&format!("{error:?}"))
-                    .map_or_else(|| error.to_string(), Into::into),
+                explain_connection(details).map_or(text, Into::into),
             ),
         }
     }

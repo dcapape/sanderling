@@ -11,7 +11,12 @@ mod bookmarks;
 mod calls;
 mod companions;
 mod cookies;
+mod debugger;
+mod desktop_capture;
 mod downloads;
+mod files;
+mod history;
+mod identity;
 mod idle;
 mod library;
 mod locks;
@@ -31,7 +36,9 @@ mod scripting;
 mod session;
 mod side_panel;
 mod storage;
-
+mod tab_capture;
+mod tab_groups;
+mod updating;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -39,20 +46,22 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use net::request_filter::set_request_filter;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use servo::extension_clipboard::set_clipboard_access;
 use servo::protocol_handler::ProtocolRegistry;
 use servo::user_contents::{
     UserScriptFallback, UserScriptFilter, UserScriptRunAt, UserScriptWorld, UserStyleSheet,
 };
 use servo::{
     ConsoleLogLevel, ContextMenuElementInformation, EventLoopWaker, LoadStatus, RenderingContext,
-    Servo, StringRequest, UserContentManager, UserScript, WebView, WebViewDelegate, WebViewId,
-    WorldDocumentId, WorldMessage,
+    ScreenGeometry, Servo, StringRequest, UserContentManager, UserScript, WebView, WebViewDelegate,
+    WebViewId, WorldDocumentId, WorldMessage,
 };
 use url::Url;
 
@@ -63,10 +72,13 @@ use self::bookmarks::Bookmarks;
 pub use self::bookmarks::{BookmarkChange, BookmarkItem};
 use self::companions::Companions;
 use self::cookies::CookieChanges;
+use self::identity::SignIn;
+pub use self::debugger::{Allows, Answer as ControlAnswer, ControlEvent, PageControl};
+pub use self::desktop_capture::CaptureChoice;
 pub use self::library::{Candidate, InstallQuestion, Opener};
 use self::library::{Library, short_name};
 pub use self::manifest::Extension;
-use self::manifest::{Access, ContentScript, ScriptPlace, SourceFile};
+use self::manifest::{Access, CLIPBOARD_READ, ContentScript, ScriptPlace, SourceFile};
 use self::menus::Menus;
 pub use self::menus::{MenuEntry, MenuKind};
 use self::moving::Move;
@@ -81,9 +93,11 @@ pub use self::proxy::FILE as PROXY_FILE;
 use self::rules::Rules;
 use self::rulesets::RuleSets;
 use self::scripting::{Content, Origin, Registered};
-pub use self::side_panel::{PanelId, SidePanel};
 use self::session::{Audience, CONNECT, Place, ScriptId, Session, USER_CONNECT};
+pub use self::side_panel::{PanelId, SidePanel};
 use self::storage::{Changes, Items, Limits, StorageArea};
+pub use self::tab_groups::{COLORS as GROUP_COLORS, GroupLook};
+pub use self::updating::{Get, Mark, Staged, Update, Updater, fetch_from_store, store_id};
 
 /// How long the first page has to load before extensions that want to run at startup do.
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
@@ -130,8 +144,80 @@ pub trait Tabs {
     fn set_pinned(&self, _tab: WebViewId, _is_pinned: bool) -> Result<(), String> {
         Err("Tabs cannot be pinned here.".into())
     }
+    /// Puts a tab in another place among those of its window, or as close to it as it can be.
+    fn move_to(&self, _tab: WebViewId, _index: usize) -> Result<(), String> {
+        Err("Tabs cannot be moved here.".into())
+    }
+    /// [`Extensions::group_look`] may be another one for any tab.
+    fn groups_changed(&self) {}
+    /// The same number for a tab whatever page it shows. None if there is none.
+    fn key(&self, _tab: WebViewId) -> Option<u64> {
+        None
+    }
+    /// The tabs on the screen that have no page yet, only the browser's own for new tabs.
+    fn empty(&self) -> Vec<EmptyTab> {
+        Vec::new()
+    }
+    /// Opens an address in one of those.
+    fn fill(&self, _key: u64, _url: Url) -> Result<(), String> {
+        Err("There is no such tab.".into())
+    }
+    fn close_empty(&self, _key: u64) -> Result<(), String> {
+        Err("There is no such tab.".into())
+    }
+    /// For pages that nobody sees.
+    fn screen(&self) -> Option<ScreenGeometry> {
+        None
+    }
+    /// The page of the search engine for these words.
+    fn search(&self, _words: &str) -> Option<Url> {
+        None
+    }
     /// Opens the page of an extension's button.
     fn open_popup(&self, extension_id: &str) -> Result<(), String>;
+}
+
+/// See [`Tabs::empty`].
+#[derive(Clone, Copy)]
+pub struct EmptyTab {
+    pub key: u64,
+    pub window: u64,
+    pub index: usize,
+}
+
+/// A page where the user has been.
+pub struct Visited {
+    pub url: String,
+    pub title: String,
+    /// In milliseconds since 1970.
+    pub last: i64,
+    pub visits: usize,
+    /// How often the user has typed the address.
+    pub typed: usize,
+}
+
+/// What an extension looks for in the history.
+pub struct PastQuery {
+    pub text: String,
+    /// In milliseconds since 1970.
+    pub from: i64,
+    pub to: i64,
+    pub most: usize,
+}
+
+/// Where the user has been.
+pub trait Past {
+    /// Finds pages, the last one first. The answer comes later, and wakes the browser.
+    fn find(&self, query: PastQuery, answer: Sender<Vec<Visited>>);
+    /// Finds the times when the user was on this page.
+    fn visits(&self, url: &str, answer: Sender<Vec<i64>>);
+    fn add(&self, url: &Url);
+    fn forget(&self, url: &str);
+    fn forget_between(&self, from: i64, to: i64);
+    /// The address and title of the pages that are used most.
+    fn favorites(&self, count: usize) -> Vec<(String, String)>;
+    /// Forgets the last while, or everything.
+    fn clear(&self, last: Option<Duration>);
 }
 
 /// Where a tab is.
@@ -181,13 +267,32 @@ pub struct Extensions {
     proxy_choices: RefCell<proxy::Choices>,
     /// The side panels that are open, by the number of the window.
     panels: RefCell<HashMap<u64, side_panel::Open>>,
+    sign_ins: RefCell<Vec<SignIn>>,
+    /// None in private windows and in tests.
+    history: RefCell<Option<Rc<dyn Past>>>,
+    /// The scripts that wait for something from it.
+    history_waits: RefCell<Vec<history::Wait>>,
+    /// The ids of tabs by [`Tabs::key`].
+    kept_ids: RefCell<HashMap<u64, u64>>,
+    groups: RefCell<tab_groups::Groups>,
+    /// The pages that extensions control, and what they do it with.
+    controlled: RefCell<Vec<debugger::Controlled>>,
+    page_control: RefCell<Option<Rc<dyn PageControl>>>,
     last_question: Cell<u64>,
+    /// The extensions that may not read the clipboard, as the user has said. They are not asked for
+    /// again until the browser starts anew.
+    kept_from_clipboard: RefCell<HashSet<String>>,
     /// Extensions from other browsers whose data is on its way.
     moves: RefCell<Vec<Move>>,
     /// The ids of those that the browser was closed in the middle of.
     unfinished: RefCell<Vec<String>>,
     moved: RefCell<Vec<Moved>>,
     waker: RefCell<Option<Arc<dyn EventLoopWaker>>>,
+    /// The tabs whose sound some extension has, and when that was looked up.
+    captured: RefCell<HashSet<WebViewId>>,
+    captures_seen: Cell<u64>,
+    /// Those that have a newer version in place, by id. True means that they need not be idle.
+    waiting_updates: RefCell<HashMap<String, bool>>,
 }
 
 /// The tabs that extensions have heard about.
@@ -250,6 +355,10 @@ struct Installed {
     /// None without the permission.
     menus: RefCell<Option<Menus>>,
     side_panel: RefCell<side_panel::Settings>,
+    /// What it has opened with `chrome.windows.create`, each with the window that it is in.
+    window_tabs: RefCell<Vec<(u64, WebViewId)>>,
+    /// Those of them that would be small windows in Chrome, and the tab that was active before.
+    popup_tabs: RefCell<Vec<(WebViewId, u64)>>,
     /// Where its content scripts run.
     world: UserScriptWorld,
     /// For the scripts that `api.js` adds to the background page.
@@ -393,10 +502,39 @@ const USER_MESSAGE: &str = "runtime.onUserScriptMessage";
 /// Between the id of an extension and the name of one of its worlds for `chrome.userScripts`.
 const USER_WORLD: char = '/';
 
+/// The world of the script that websites use to send messages to extensions, one for them all. The
+/// website can use what it does under the names of all of them, so the extension is in the message
+/// and its manifest decides.
+const SITE_WORLD: &str = "/site";
+/// The number for it, next to those of [`Session::user_world`].
+const SITE: usize = usize::MAX;
+const SITE_MESSAGE: &str = "runtime.onMessageExternal";
+const SITE_CONNECT: &str = "runtime.onConnectExternal";
+
+/// What `site.js` asks for.
+#[derive(Deserialize)]
+struct SiteRequest {
+    extension: String,
+    request: Request,
+}
+
 const STORAGE_CHANGED: &str = "storage.onChanged";
 
 /// Who may use an area of the storage.
 impl Request {
+    /// A website can send messages, and get those of the ports that it has opened.
+    fn is_for_sites(&self) -> bool {
+        match self {
+            Self::Connect { target, .. } => target.is_none(),
+            Self::Listen {}
+            | Self::Leave {}
+            | Self::Message { .. }
+            | Self::PortMessage { .. }
+            | Self::PortDisconnect { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Scripts for `chrome.userScripts` have hardly any of the extension's powers.
     fn is_for_user_scripts(&self) -> bool {
         match self {
@@ -436,13 +574,14 @@ impl Extensions {
     /// `storage_folder`.
     pub fn new(storage_folder: PathBuf, language: String) -> Self {
         let rules = Arc::<Rules>::default();
+        let files = files::Files::new(storage_folder.clone());
         Self {
             language,
             storage_folder,
             loaded: RefCell::new(Rc::new([])),
             changes: Cell::default(),
             library: RefCell::default(),
-            served: Served::new(rules.clone()),
+            served: Served::new(rules.clone(), files),
             environment: RefCell::default(),
             tab_ids: RefCell::default(),
             last_tab_id: Cell::default(),
@@ -459,12 +598,23 @@ impl Extensions {
             last_input: Cell::new(Instant::now()),
             questions: RefCell::default(),
             last_question: Cell::default(),
+            kept_from_clipboard: RefCell::default(),
             moves: RefCell::default(),
             unfinished: RefCell::default(),
             moved: RefCell::default(),
             waker: RefCell::default(),
+            captured: RefCell::default(),
+            captures_seen: Cell::default(),
+            waiting_updates: RefCell::default(),
             proxy_choices: RefCell::default(),
             panels: RefCell::default(),
+            sign_ins: RefCell::default(),
+            history: RefCell::default(),
+            history_waits: RefCell::default(),
+            kept_ids: RefCell::default(),
+            groups: RefCell::default(),
+            controlled: RefCell::default(),
+            page_control: RefCell::default(),
         }
     }
 
@@ -490,6 +640,7 @@ impl Extensions {
             set_request_filter(Some(self.rules.clone()));
         }
         self.served.add(extension.clone(), installed.nonce.clone());
+        servo::note_extension_version(&extension.id, &extension.source());
         self.use_permissions(&extension);
         installed.update_request_events(&self.rules);
         let all = self.all();
@@ -512,6 +663,8 @@ impl Extensions {
             installed.uninstall(&environment.content);
         }
         installed.close_offscreen(self);
+        self.end_sign_ins_of(id);
+        self.end_control_of(id);
         self.forget_panels_of(id);
         installed.companions.borrow_mut().stop();
         installed.session.borrow_mut().sleep();
@@ -522,6 +675,7 @@ impl Extensions {
         let web_requests = &self.rules.web_requests;
         web_requests.set_listeners(&installed.extension, &BTreeSet::new());
         self.served.remove(id);
+        servo::forget_extension_version(id);
         let mut left = self.all().to_vec();
         left.retain(|it| it.extension.id != id);
         self.set_loaded(left);
@@ -601,10 +755,16 @@ impl Extensions {
         self.proxy_choices.borrow_mut().is_stale = true;
     }
 
-    /// Serves the extensions' files. For [`servo::ServoBuilder::protocol_registry`].
+    /// Serves the extensions' files. For [`servo::ServoBuilder::protocol_registry`]. Also tells the
+    /// engine what they may do with the clipboard.
     pub fn protocols(&self) -> ProtocolRegistry {
+        let served = self.served.clone();
+        set_clipboard_access(move |id| served.clipboard_access(id));
         let mut protocols = ProtocolRegistry::default();
         if protocols.register(SCHEME, self.served.clone()).is_err() {
+            unreachable!("the scheme is allowed and there is no other handler");
+        }
+        if protocols.register(files::FILES_SCHEME, self.served.files()).is_err() {
             unreachable!("the scheme is allowed and there is no other handler");
         }
         protocols
@@ -624,10 +784,17 @@ impl Extensions {
         self.served.set_downloads(downloads);
     }
 
+    pub fn set_history(&self, history: Rc<dyn Past>) {
+        *self.history.borrow_mut() = Some(history);
+    }
+
     /// How to have [`Extensions::tick`] called soon, for requests that wait for an extension.
     pub fn set_waker(&self, waker: Arc<dyn EventLoopWaker>) {
         self.cookie_changes.set_waker(waker.clone());
         *self.waker.borrow_mut() = Some(waker.clone());
+        let for_captures = waker.clone();
+        sanderling_media::capture::set_waker(Box::new(move || for_captures.wake()));
+        self.rules.returns.set_waker(waker.clone());
         self.rules.web_requests.set_waker(waker);
     }
 
@@ -656,10 +823,15 @@ impl Extensions {
             self.open_moving_page(&id);
         }
         self.startup_at.set(Some(Instant::now() + STARTUP_DELAY));
+        // For what extensions' pages read from sites.
+        set_request_filter(Some(self.rules.clone()));
     }
 
     /// Closes the background pages. Call this before Servo is dropped.
     pub fn stop(&self) {
+        self.end_all_sign_ins();
+        self.end_control(|_| true, None);
+        self.page_control.take();
         for installed in self.all().iter() {
             installed.close_offscreen(self);
             installed.companions.borrow_mut().stop();
@@ -677,6 +849,10 @@ impl Extensions {
         self.pass_on_downloads();
         self.pass_on_proxies();
         self.pass_on_tabs();
+        self.pass_on_history();
+        self.pass_on_captures();
+        let control_at = self.pass_on_control();
+        self.update_idle();
         let now = Instant::now();
         let startup_at = self.startup_at.get().filter(|startup_at| {
             let is_due = *startup_at <= now;
@@ -710,8 +886,10 @@ impl Extensions {
             .chain(self.close_old_notifications(now))
             .chain(self.look_for_user(now))
             .chain(self.look_at_moves(now))
+            .chain(self.look_at_sign_ins(now))
             .chain(startup_at)
             .chain(release_at)
+            .chain(control_at)
             .min()
     }
 
@@ -867,6 +1045,22 @@ impl Extensions {
 
     /// Call this from [`WebViewDelegate::handle_world_message`].
     pub fn handle(&self, webview: &WebView, message: WorldMessage, request: StringRequest) {
+        if message.world == SITE_WORLD {
+            let Ok(asked) = serde_json::from_str::<SiteRequest>(&message.body) else {
+                return request.failure("Invalid arguments.".into());
+            };
+            let is_wanted = |installed: &Rc<Installed>| {
+                let mut sites = installed.extension.connectable.iter();
+                sites.any(|site| site.matches(&message.url))
+            };
+            // The website does not learn whether there is such an extension.
+            return match self.get(&asked.extension).filter(is_wanted) {
+                Some(installed) if asked.request.is_for_sites() => {
+                    installed.handle(self, webview, message, asked.request, request);
+                }
+                _ => request.failure(session::NO_RECEIVER.into()),
+            };
+        }
         let id = message.world.split(USER_WORLD).next().unwrap_or_default();
         let Some(installed) = self.get(id) else {
             return request.failure("This extension is not loaded.".into());
@@ -898,6 +1092,43 @@ impl Extensions {
             "tabs.onUpdated",
             |id, tab| json!([id, { "status": status }, tab]),
         );
+    }
+
+    /// A tab shows another address. `before` is the one from before if the page is the same, and has
+    /// only changed its address.
+    pub fn tab_url_changed(&self, tab: &WebView, url: &Url, before: Option<&Url>) {
+        for installed in self.all().iter() {
+            // Where the user is shows only to extensions that may know it.
+            let extension = &installed.extension;
+            if installed.session.borrow().has_listeners("tabs.onUpdated")
+                && (extension.has_permission("tabs") || extension.may_use(tab.id(), url))
+            {
+                let mut details = self.describe_tab(tab, extension);
+                details["url"] = json!(url);
+                let args = json!([self.tab_id(tab.id()), { "url": url }, details]);
+                installed.fire(self, "tabs.onUpdated", &args.to_string());
+            }
+        }
+        let Some(before) = before else { return };
+        let is_fragment = before[..url::Position::AfterQuery] == url[..url::Position::AfterQuery];
+        let name = match is_fragment {
+            true => "webNavigation.onReferenceFragmentUpdated",
+            false => "webNavigation.onHistoryStateUpdated",
+        };
+        self.tab_event(tab, name, |id, _| {
+            json!([{
+                "tabId": id,
+                "frameId": 0,
+                "parentFrameId": -1,
+                "frameType": "outermost_frame",
+                "documentLifecycle": "active",
+                "processId": -1,
+                "timeStamp": session::milliseconds(),
+                "transitionType": "link",
+                "transitionQualifiers": [],
+                "url": url,
+            }])
+        });
     }
 
     /// The user or an extension has pinned a tab, or made it an ordinary one again.
@@ -947,11 +1178,36 @@ impl Extensions {
 
     pub fn tab_closed(&self, tab: WebViewId) {
         let window = self.window_of(tab);
+        self.sign_in_closed(tab);
         self.page_closed(tab);
         let id = self.tab_ids.borrow_mut().remove(&tab);
         if let Some(id) = id {
+            self.kept_ids.borrow_mut().retain(|_, kept| *kept != id);
             self.forget_panels_in(id);
+            self.leave_group(id);
+            self.control_lost(tab);
             let details = json!([id, { "windowId": window, "isWindowClosing": false }]);
+            self.fire("tabs.onRemoved", &details.to_string());
+            for installed in self.all().iter() {
+                let mut popups = installed.popup_tabs.borrow_mut();
+                let count = popups.len();
+                popups.retain(|(popup, _)| *popup != tab);
+                let was_popup = popups.len() < count;
+                drop(popups);
+                if was_popup {
+                    let args = json!([calls::POPUP_WINDOWS + id]).to_string();
+                    installed.fire(self, "windows.onRemoved", &args);
+                }
+            }
+        }
+    }
+
+    /// The same for a tab without a page, by its [`Tabs::key`].
+    pub fn empty_closed(&self, key: u64) {
+        let id = self.kept_ids.borrow_mut().remove(&key);
+        if let Some(id) = id {
+            self.leave_group(id);
+            let details = json!([id, { "windowId": self.current_window(), "isWindowClosing": false }]);
             self.fire("tabs.onRemoved", &details.to_string());
         }
     }
@@ -965,6 +1221,9 @@ impl Extensions {
         self.fire("tabs.onDetached", &details.to_string());
         let details = json!([id, { "newWindowId": to.0, "newPosition": to.1 }]);
         self.fire("tabs.onAttached", &details.to_string());
+        // The others of its group stay where they are.
+        self.set_group(id, None);
+        self.control_lost(tab);
     }
 
     /// Forgets the scripts of a closed tab or popup.
@@ -1040,6 +1299,7 @@ impl Extensions {
     pub fn menu(&self, info: &ContextMenuElementInformation) -> Vec<MenuEntry> {
         self.all()
             .iter()
+            .filter(|installed| installed.extension.may_call("contextMenus"))
             .flat_map(|installed| {
                 let menus = installed.menus.borrow();
                 menus
@@ -1052,7 +1312,8 @@ impl Extensions {
 
     /// What an extension adds to the menu of its button.
     pub fn button_menu(&self, extension_id: &str) -> Vec<MenuEntry> {
-        let Some(installed) = self.get(extension_id) else {
+        let installed = self.get(extension_id);
+        let Some(installed) = installed.filter(|it| it.extension.may_call("contextMenus")) else {
             return Vec::new();
         };
         let menus = installed.menus.borrow();
@@ -1199,6 +1460,8 @@ impl Extensions {
                 let wish = match &question.wish {
                     Wish::Access { access, .. } => permissions::describe(access),
                     Wish::Program(program) => self.describe_program(&installed, program),
+                    // Has a window of its own.
+                    Wish::Capture(_) => return None,
                 };
                 Some((question.id, short_name(&installed.extension.name), wish))
             })
@@ -1231,10 +1494,15 @@ impl Extensions {
                 }
                 return;
             }
+            Wish::Capture(_) => return,
         };
         let Some(installed) = installed else {
             return request.failure("The extension is gone.".into());
         };
+        if !is_allowed && new.permissions.iter().any(|name| name == CLIPBOARD_READ) {
+            let id = question.extension_id.clone();
+            self.kept_from_clipboard.borrow_mut().insert(id);
+        }
         if is_allowed {
             let mut access = installed.extension.granted_access();
             access.permissions.extend(new.permissions.iter().cloned());
@@ -1253,6 +1521,7 @@ impl Extensions {
         extension.set_granted_access(access);
         permissions::save(extension, &self.storage_folder.join(&extension.id))?;
         self.use_permissions(extension);
+        self.stop_what_is_not_permitted(installed);
         if let Some(environment) = self.environment() {
             installed
                 .install_worlds(&environment.content, &self.language)
@@ -1260,6 +1529,50 @@ impl Extensions {
             installed.install_registered(&environment.content);
         }
         Ok(())
+    }
+
+    /// Ends what an extension has started with a permission that it does not have any more. Its
+    /// events, rules, registered scripts and menus go by the permissions of the moment, and are
+    /// there again if it gets them back.
+    fn stop_what_is_not_permitted(&self, installed: &Installed) {
+        let extension = &installed.extension;
+        installed.session.borrow_mut().check_request_events();
+        installed.update_request_events(&self.rules);
+        if !extension.may_call("alarms") {
+            let mut session = installed.session.borrow_mut();
+            if !session.alarms().is_empty() {
+                session.change_alarms(|alarms| alarms.clear());
+            }
+        }
+        if !extension.may_call("notifications") {
+            installed.notifications.take();
+            self.notifications_changed.set(true);
+        }
+        if !extension.may_call("offscreen") {
+            installed.close_offscreen(self);
+        }
+        if !extension.may_call("tabCapture") && !extension.may_call("desktopCapture") {
+            installed.stop_capture();
+        }
+        if !extension.may_call("identity") {
+            self.end_sign_ins_of(&extension.id);
+        }
+        if !extension.may_call("debugger") {
+            self.end_control_of(&extension.id);
+        }
+        if !extension.may_call("sidePanel") {
+            self.forget_panels_of(&extension.id);
+        }
+        if !extension.has_permission("nativeMessaging") {
+            let mut companions = installed.companions.borrow_mut();
+            companions.end_all(&mut installed.session.borrow_mut());
+        }
+        if extension.can_have_permission("proxy") {
+            self.proxy_choices.borrow_mut().is_stale = true;
+            self.pass_on_proxies();
+        }
+        // It can show how many requests were blocked.
+        self.buttons_changed.set(true);
     }
 
     /// `chrome.permissions.request`.
@@ -1273,30 +1586,46 @@ impl Extensions {
         });
         match missing {
             Err(error) => request.failure(error),
-            Ok(missing) if missing.is_empty() => request.success(r#"{"value":true}"#.into()),
-            Ok(access) => {
-                let mut questions = self.questions.borrow_mut();
-                // Asking again takes the place of asking before.
-                let is_old = |question: &mut Question| {
-                    question.extension_id == extension.id
-                        && matches!(question.wish, Wish::Access { .. })
-                };
-                for old in questions.extract_if(.., is_old) {
-                    if let Wish::Access { request, .. } = old.wish {
-                        request.success(r#"{"value":false}"#.into());
-                    }
-                }
-                let id = self.last_question.get() + 1;
-                self.last_question.set(id);
-                questions.push(Question {
-                    id,
-                    extension_id: extension.id.clone(),
-                    wish: Wish::Access { access, request },
-                    asked_at: Instant::now(),
-                });
-                self.notifications_changed.set(true);
+            Ok(missing) => self.ask_for(extension, missing, request),
+        }
+    }
+
+    /// When a page of an extension wants to read the clipboard, and it does not have the permission.
+    fn ask_for_clipboard(&self, extension: &Extension, request: StringRequest) {
+        if self.kept_from_clipboard.borrow().contains(&extension.id) {
+            return request.success(r#"{"value":false}"#.into());
+        }
+        let wanted = Access {
+            permissions: vec![CLIPBOARD_READ.into()],
+            ..Access::default()
+        };
+        self.ask_for(extension, permissions::missing(extension, wanted), request);
+    }
+
+    /// Asks the user for this, which the extension does not have.
+    fn ask_for(&self, extension: &Extension, access: Access, request: StringRequest) {
+        if access.is_empty() {
+            return request.success(r#"{"value":true}"#.into());
+        }
+        let mut questions = self.questions.borrow_mut();
+        // Asking again takes the place of asking before.
+        let is_old = |question: &mut Question| {
+            question.extension_id == extension.id && matches!(question.wish, Wish::Access { .. })
+        };
+        for old in questions.extract_if(.., is_old) {
+            if let Wish::Access { request, .. } = old.wish {
+                request.success(r#"{"value":false}"#.into());
             }
         }
+        let id = self.last_question.get() + 1;
+        self.last_question.set(id);
+        questions.push(Question {
+            id,
+            extension_id: extension.id.clone(),
+            wish: Wish::Access { access, request },
+            asked_at: Instant::now(),
+        });
+        self.notifications_changed.set(true);
     }
 
     /// The page that an extension has for new tabs. The last one that was added goes first.
@@ -1344,10 +1673,17 @@ struct BackgroundPages {
 }
 
 impl WebViewDelegate for BackgroundPages {
+    fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> {
+        self.extensions.upgrade()?.environment()?.tabs.screen()
+    }
+
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         if let Some(extensions) = self.extensions.upgrade() {
             for installed in extensions.all().iter() {
                 installed.offscreen_load_status(webview.id(), status);
+            }
+            if status == LoadStatus::Complete {
+                extensions.sign_in_loaded(webview.id());
             }
         }
     }
@@ -1449,6 +1785,8 @@ impl Installed {
         Ok(Self {
             menus: RefCell::new(menus),
             side_panel: RefCell::new(side_panel::Settings::new(folder)),
+            window_tabs: RefCell::default(),
+            popup_tabs: RefCell::default(),
             notifications: RefCell::default(),
             idle: RefCell::default(),
             companions: RefCell::new(Companions::open(folder)),
@@ -1567,7 +1905,7 @@ impl Installed {
     ) -> Result<(), Box<dyn Error>> {
         let extension = &self.extension;
         let mut scripts = Vec::new();
-        if self.registered.borrow().is_some() {
+        if self.registered.borrow().is_some() && extension.has_permission("scripting") {
             // Makes a world in each page, so that there is one when the extension wants to run a
             // script in it.
             let everywhere = UserScriptFilter {
@@ -1583,6 +1921,24 @@ impl Installed {
             ));
         }
 
+        if !extension.connectable.is_empty() {
+            let sites = UserScriptFilter {
+                matches: extension.connectable.clone(),
+                all_frames: true,
+                ..UserScriptFilter::default()
+            };
+            scripts.push(Rc::new(
+                UserScript::new(String::new(), None)
+                    .with_run_at(UserScriptRunAt::DocumentStart)
+                    .with_filter(sites)
+                    .in_world(UserScriptWorld {
+                        name: SITE_WORLD.into(),
+                        prelude: Arc::new(include_str!("site.js").into()),
+                        in_page: true,
+                    }),
+            ));
+        }
+
         // The API for the extension's own pages comes with an empty script.
         let base = Url::parse(&format!("{SCHEME}://{}/", extension.id))?;
         let background = extension.background.as_ref();
@@ -1591,7 +1947,6 @@ impl Installed {
             "background": background.map(|background| &background.page),
             "worker": background.and_then(|background| background.worker.as_ref()),
             "nonce": self.nonce,
-            "hosts": !(extension.hosts.is_empty() && extension.optional.origins.is_empty()),
         });
         let own_pages = UserScriptFilter {
             matches: vec![format!("{base}*").parse()?],
@@ -1632,8 +1987,12 @@ impl Installed {
     ) {
         let open = |extension: &Extension| extensions.open(extension);
         let mut session = self.session.borrow_mut();
+        let is_site = from.world == SITE_WORLD;
         let user_world = from.world.split_once(USER_WORLD);
-        let user_world = user_world.map(|(_, name)| session.user_world(name));
+        let user_world = user_world.map(|(_, name)| match is_site {
+            true => SITE,
+            false => session.user_world(name),
+        });
         if user_world.is_some() && !operation.is_for_user_scripts() {
             return request.failure("User scripts cannot do this.".into());
         }
@@ -1660,9 +2019,7 @@ impl Installed {
                 {
                     return request.failure(error);
                 }
-                if event.starts_with("webNavigation.")
-                    && !self.extension.has_permission("webNavigation")
-                {
+                if event.starts_with("webNavigation.") && !self.extension.may_call(&event) {
                     return request.failure(
                         "The extension does not have the webNavigation permission.".into(),
                     );
@@ -1675,7 +2032,9 @@ impl Installed {
             Request::Unsubscribe { event } => session.unsubscribe(place, &event),
             Request::Message { message } => {
                 let sender = extensions.sender(&self.extension, webview, &from);
-                let event = if user_world.is_some() {
+                let event = if is_site {
+                    SITE_MESSAGE
+                } else if user_world.is_some() {
                     USER_MESSAGE
                 } else {
                     MESSAGE
@@ -1716,7 +2075,9 @@ impl Installed {
                     Some(_) => None,
                 };
                 let sender = extensions.sender(&self.extension, webview, &from);
-                let event = if user_world.is_some() {
+                let event = if is_site {
+                    SITE_CONNECT
+                } else if user_world.is_some() {
                     USER_CONNECT
                 } else {
                     CONNECT
@@ -1771,6 +2132,10 @@ impl Installed {
             Request::Locks {} if place.is_page => {
                 return request.success(session.locks.describe().to_string());
             }
+            Request::Call { api, .. } if place.is_page && !self.extension.may_call(&api) => {
+                return request
+                    .failure("The extension does not have the permission for this.".into());
+            }
             Request::Call { api, args } if place.is_page => {
                 if let Some(name) = api.strip_prefix("scripting.")
                     && matches!(name, "executeScript" | "insertCSS" | "removeCSS")
@@ -1800,9 +2165,40 @@ impl Installed {
                     let details = args.first().unwrap_or(&Value::Null);
                     return extensions.ask_for_access(self, details, request);
                 }
+                if api == "clipboard.askToRead" {
+                    return extensions.ask_for_clipboard(&self.extension, request);
+                }
+                if let "history.search" | "history.getVisits" = &*api {
+                    let details = args.first().unwrap_or(&Value::Null);
+                    return extensions.look_back(&api, details, request);
+                }
+                if api == "identity.launchWebAuthFlow" {
+                    let details = args.first().unwrap_or(&Value::Null);
+                    return extensions.sign_in(self, details, request);
+                }
                 if let Some(name) = api.strip_prefix("offscreen.") {
                     let details = args.first().unwrap_or(&Value::Null);
                     return self.call_offscreen(extensions, name, details, request);
+                }
+                // The second one needs no permission, as the user is always asked.
+                if let "desktopCapture.choose" | "mediaDevices.choose" = &*api {
+                    let details = args.first().unwrap_or(&Value::Null);
+                    return extensions.ask_for_capture(self, details, request);
+                }
+                if api == "desktopCapture.cancel" {
+                    let number = args.first().and_then(Value::as_u64).unwrap_or_default();
+                    extensions.cancel_capture(self, number);
+                    return request.success("{}".into());
+                }
+                if let Some(name) = api.strip_prefix("tabCapture.") {
+                    let details = args.first().unwrap_or(&Value::Null);
+                    return match self.call_tab_capture(extensions, name, details) {
+                        Ok(value) => request.success(json!({ "value": value }).to_string()),
+                        Err(error) => request.failure(error),
+                    };
+                }
+                if api == "debugger.sendCommand" {
+                    return extensions.send_command(&self.extension, &args, request);
                 }
                 if api == "tabs.captureVisibleTab" {
                     return extensions.capture(&self.extension, &args, request);
@@ -1889,8 +2285,9 @@ impl Installed {
 
     fn update_request_events(&self, rules: &Rules) {
         if let Some(events) = self.session.borrow_mut().take_request_events()
-            && self.extension.has_permission("webRequest")
+            && self.extension.can_have_permission("webRequest")
         {
+            // Leaves out those that it has no permission for.
             rules.web_requests.set_listeners(&self.extension, &events);
         }
     }
@@ -1981,7 +2378,7 @@ impl Installed {
             .storage_folder
             .join(&self.extension.id)
             .join(file);
-        let area = StorageArea::open(path, limits)
+        let area = StorageArea::open_sealed(path, limits)
             .map_err(|error| format!("The extension's data cannot be read: {error}"))?;
         Ok(entry.insert(area))
     }

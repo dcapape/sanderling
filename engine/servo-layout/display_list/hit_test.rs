@@ -26,8 +26,8 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
 
 use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
-use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
-use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
+use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState, is_overlay};
+use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, TextFragment};
 use crate::geom::PhysicalRect;
 
 struct DomPositionCandidate {
@@ -56,6 +56,8 @@ pub(crate) struct HitTest<'a> {
     /// by enclosing reference frames in stacking contexts, but we don't have that option
     /// here, so we must handle them manually.
     collected_reference_frame_clips: Vec<ClipId>,
+    /// Sanderling: whether only the pseudo-elements of a view transition are left.
+    is_after_page: bool,
 }
 
 impl<'a> HitTest<'a> {
@@ -73,6 +75,7 @@ impl<'a> HitTest<'a> {
             dom_position_candidate: None,
             clip_hit_test_results: FxHashMap::default(),
             collected_reference_frame_clips: Default::default(),
+            is_after_page: false,
         };
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
@@ -195,6 +198,27 @@ impl PaintTraversalHandler for HitTest<'_> {
         false
     }
 
+    // Sanderling: one can't touch what is only seen in the picture of a view transition.
+    fn skips(&self, stacking_context: &StackingContext) -> bool {
+        stacking_context.capture.is_some()
+    }
+
+    fn is_overlay(&self, stacking_context: &StackingContext) -> bool {
+        is_overlay(
+            self.stacking_context_tree.captures.as_deref(),
+            stacking_context,
+        )
+    }
+
+    fn end_of_page(&mut self) {
+        let captures = self.stacking_context_tree.captures.as_ref();
+        if !self.is_after_page && captures.is_some_and(|captures| captures.root.is_some()) {
+            self.items.clear();
+            self.dom_position_candidate = None;
+        }
+        self.is_after_page = true;
+    }
+
     fn leave_stacking_context(
         &mut self,
         _: &TraversalState,
@@ -205,8 +229,28 @@ impl PaintTraversalHandler for HitTest<'_> {
         }
     }
 
-    fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
-        Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
+    fn leaves_out(
+        &mut self,
+        state: &TraversalState,
+        area: impl FnOnce() -> PhysicalRect<Au>,
+        _stacking_context: Option<&BoxFragment>,
+    ) -> bool {
+        if !self.hit_test_clip_id(state.clip_id) {
+            return true;
+        }
+        self.location_in_spatial_node(state.spatial_id)
+            .is_some_and(|(point, _)| {
+                !area()
+                    .translate(state.origin.to_vector())
+                    .to_webrender()
+                    // Rectangles are rounded when they get to the painter.
+                    .inflate(1., 1.)
+                    .contains(point)
+            })
+    }
+
+    fn visit_box(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
+        Fragment::Box(fragment.clone()).hit_test(state, self);
     }
 
     fn visit_text(
@@ -221,7 +265,10 @@ impl PaintTraversalHandler for HitTest<'_> {
 
 impl Clip {
     fn contains(&self, point: LayoutPoint) -> bool {
-        rounded_rect_contains_point(self.rect, &self.radii, point)
+        rounded_rect_contains_point(self.rect, &self.radii, point) &&
+            self.outline
+                .as_ref()
+                .is_none_or(|outline| outline.contains(point))
     }
 }
 
@@ -246,7 +293,8 @@ impl Fragment {
                     // <https://drafts.csswg.org/css-ui-4/#inertness>
                     // > Hit-testing must act as if the pointer-events property were set to none.
                     let inherited_ui = style.get_inherited_ui();
-                    if inherited_ui.pointer_events == PointerEvents::None ||
+                    if inherited_ui.pointer_events == PointerEvents::None &&
+                        !hit_test.flags.contains(HitTestFlags::IgnorePointerEvents) ||
                         inherited_ui._moz_inert == Inert::Inert ||
                         inherited_ui.interactivity == Interactivity::Inert
                     {
@@ -554,7 +602,11 @@ impl ClosestFragmentSearch {
                 .base()
                 .map(|base| base.rect().origin)
                 .unwrap_or_default();
-            self.collect_scrolled_children(stacking_context_tree, child, point - offset.to_vector());
+            self.collect_scrolled_children(
+                stacking_context_tree,
+                child,
+                point - offset.to_vector(),
+            );
         }
     }
 

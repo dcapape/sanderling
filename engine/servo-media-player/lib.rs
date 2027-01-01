@@ -136,6 +136,9 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     /// Sanderling: whether nobody can see the pictures. Playback goes on, but the player may leave
     /// them out until this changes.
     fn set_out_of_sight(&self, _out_of_sight: bool) {}
+    /// Sanderling: whether the video is in a tab that is hidden. The player may leave its pictures
+    /// out after a while. The sound goes on.
+    fn set_in_hidden_tab(&self, _is_hidden: bool) {}
     /// Sanderling: waits a moment for the first picture after pictures were left out, for a script
     /// that reads it.
     fn wait_for_picture(&self) {}
@@ -143,6 +146,10 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+    /// Sanderling: how many frames were shown, and the time of the last one in the film.
+    fn shown(&self) -> (u32, f64) {
+        (0, 0.)
+    }
     /// Sanderling: how many frames were due so far, and how many of them came too late.
     fn frame_counts(&self) -> (u32, u32) {
         (0, 0)

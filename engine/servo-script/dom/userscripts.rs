@@ -7,6 +7,8 @@
 
 use std::cell::Cell;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use embedder_traits::user_contents::{
     InheritedAddresses, UserScript, UserScriptRunAt, UserScriptWorld,
@@ -31,7 +33,10 @@ use servo_arc::Arc as ServoArc;
 use servo_url::ServoUrl;
 use style::context::QuirksMode;
 use style::media_queries::MediaList;
+use style::properties::{LonghandId, PropertyDeclarationId};
 use style::stylesheets::{AllowImportRules, Origin, Stylesheet};
+use style::values::computed::Image;
+use style_traits::ToCss;
 use url::Url;
 
 use crate::DomTypeHolder;
@@ -39,12 +44,16 @@ use crate::dom::bindings::conversions::{StringificationBehavior, root_from_objec
 use crate::dom::bindings::error::{Error, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::embedded_content::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlheadelement::HTMLHeadElement;
+use crate::dom::inspecting::{INSPECT_FUNCTION, INSPECTOR_WORLD, inspect};
+use crate::dom::inspector_agent::{AGENT_FUNCTION, ask_agent};
 use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::window::Window;
+use crate::event_loop::recording::{RECORD_FUNCTION, record};
 use crate::routed_promise::{RoutedPromiseListener, callback_promise};
 use crate::scripting::shared_script::SharedScript;
 
@@ -70,6 +79,34 @@ const COLLECT_FUNCTION: &std::ffi::CStr = c"__sanderlingCollect";
 /// cannot find it out otherwise for a page from another site. Also only for the embedder's first
 /// script.
 const FRAME_FUNCTION: &std::ffi::CStr = c"__sanderlingFrame";
+
+/// `busy()`: what the page has started, as a text with four numbers: the milliseconds until its next
+/// `setTimeout` is due, or -1, how many files and answers the process has asked for so far, how many
+/// of those of this tab are on their way for less than [`LONGEST_AWAITED`], and how often this window
+/// has gone to another page. Also only for the embedder's first script.
+const BUSY_FUNCTION: &std::ffi::CStr = c"__sanderlingBusy";
+
+/// What takes longer may never end, as with servers that answer when there is news.
+const LONGEST_AWAITED: Duration = Duration::from_millis(2500);
+
+/// `shown(element)`: how an element is shown, as a text with a line for each of
+/// [`SHOWN_PROPERTIES`], the text's colour, the background's, and whether it has a picture. This takes
+/// a small part of the time that asking `getComputedStyle` for each of them does. An empty text is
+/// for an element that is not shown. Also only for the embedder's first script.
+const SHOWN_FUNCTION: &std::ffi::CStr = c"__sanderlingShown";
+
+const SHOWN_PROPERTIES: [LonghandId; 10] = [
+    LonghandId::Display,
+    LonghandId::Opacity,
+    LonghandId::Visibility,
+    LonghandId::Position,
+    LonghandId::OverflowX,
+    LonghandId::Clip,
+    LonghandId::WhiteSpaceCollapse,
+    LonghandId::Cursor,
+    LonghandId::FontSize,
+    LonghandId::BackgroundClip,
+];
 
 /// One extension's global for a [`Window`].
 #[derive(JSTraceable, MallocSizeOf)]
@@ -201,15 +238,10 @@ impl Window {
 
     /// The global of the world with this name, which is made if there is none yet.
     #[expect(unsafe_code)]
-    fn world_global(&self, cx: &mut SafeJSContext, world_info: &UserScriptWorld) -> *mut JSObject {
-        let existing = self
-            .isolated_worlds()
-            .borrow()
-            .iter()
-            .find(|world| world.name == *world_info.name)
-            .map(|world| world.global.get());
-        if let Some(global) = existing {
-            return global;
+    pub(crate) fn world_global(&self, cx: &mut SafeJSContext, world_info: &UserScriptWorld) -> *mut JSObject {
+        let existing = self.existing_world(&world_info.name);
+        if !existing.is_null() {
+            return existing;
         }
 
         rooted!(&in(cx) let mut global = ptr::null_mut::<JSObject>());
@@ -236,6 +268,8 @@ impl Window {
             (STYLE_FUNCTION, change_style as NativeFunction),
             (COLLECT_FUNCTION, collect as NativeFunction),
             (FRAME_FUNCTION, frame as NativeFunction),
+            (BUSY_FUNCTION, busy as NativeFunction),
+            (SHOWN_FUNCTION, shown as NativeFunction),
         ] {
             let function = unsafe {
                 JS_DefineFunction(
@@ -244,6 +278,41 @@ impl Window {
                     name.as_ptr(),
                     Some(function),
                     1,
+                    0,
+                )
+            };
+            assert!(!function.is_null());
+        }
+        if world_info.name == INSPECTOR_WORLD {
+            let function = unsafe {
+                JS_DefineFunction(
+                    &mut realm,
+                    global.handle(),
+                    INSPECT_FUNCTION.as_ptr(),
+                    Some(inspect),
+                    3,
+                    0,
+                )
+            };
+            assert!(!function.is_null());
+            let function = unsafe {
+                JS_DefineFunction(
+                    &mut realm,
+                    global.handle(),
+                    RECORD_FUNCTION.as_ptr(),
+                    Some(record),
+                    1,
+                    0,
+                )
+            };
+            assert!(!function.is_null());
+            let function = unsafe {
+                JS_DefineFunction(
+                    &mut realm,
+                    global.handle(),
+                    AGENT_FUNCTION.as_ptr(),
+                    Some(ask_agent),
+                    4,
                     0,
                 )
             };
@@ -274,7 +343,14 @@ impl Window {
         position.map_or(0, |position| position + 1)
     }
 
-    fn name_of_world(&self, global: *mut JSObject) -> Option<String> {
+    /// The global of a world, or null if there is none with this name.
+    pub(crate) fn existing_world(&self, name: &str) -> *mut JSObject {
+        let worlds = self.isolated_worlds().borrow();
+        let world = worlds.iter().find(|world| world.name == *name);
+        world.map_or(ptr::null_mut(), |world| world.global.get())
+    }
+
+    pub(crate) fn name_of_world(&self, global: *mut JSObject) -> Option<String> {
         self.isolated_worlds()
             .borrow()
             .iter()
@@ -324,7 +400,7 @@ impl Window {
 
 /// The argument as a string, or an empty one if it is none.
 #[expect(unsafe_code)]
-fn text_argument(cx: &mut SafeJSContext, args: &CallArgs, index: u32) -> String {
+pub(crate) fn text_argument(cx: &mut SafeJSContext, args: &CallArgs, index: u32) -> String {
     rooted!(&in(cx) let argument = args.get(index).get());
     match <DOMString as js::conversions::FromJSValConvertible>::from_jsval(
         cx,
@@ -412,6 +488,83 @@ unsafe extern "C" fn frame(cx: *mut RawJSContext, argc: libc::c_uint, vp: *mut J
     if let Some(id) = id {
         DOMString::from(format!("{id:?}")).to_jsval(&mut realm, value.handle_mut());
     }
+    args.rval().set(value.get());
+    true
+}
+
+thread_local! {
+    /// When an agent that drives the browser last wanted something from a page of this thread.
+    static LAST_NEED_OF_AGENT: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn note_agent() {
+    if embedder_traits::IS_AUTOMATED.load(Ordering::Relaxed) {
+        LAST_NEED_OF_AGENT.set(Some(Instant::now()));
+    }
+}
+
+/// Whether an agent waits for a page of this thread, so that drawing it is urgent.
+pub(crate) fn is_agent_waiting() -> bool {
+    const LIMIT: Duration = Duration::from_millis(200);
+    LAST_NEED_OF_AGENT
+        .get()
+        .is_some_and(|last| last.elapsed() < LIMIT)
+}
+
+/// See [`BUSY_FUNCTION`].
+#[expect(unsafe_code)]
+unsafe extern "C" fn busy(cx: *mut RawJSContext, argc: libc::c_uint, vp: *mut JSVal) -> bool {
+    // SAFETY: The engine calls this native function with a valid context.
+    let mut cx = unsafe { SafeJSContext::from_ptr(NonNull::new(cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let mut realm = CurrentRealm::assert(&mut cx);
+    let global = GlobalScope::from_current_realm(&mut realm);
+    let window = global.as_window();
+    note_agent();
+    let next = window.with_timers(|timers| timers.next_timeout());
+    let next = next.map_or(-1, |next| next.as_millis() as i64);
+    let (asked, running) =
+        net_traits::count_awaited_fetches(window.webview_id(), LONGEST_AWAITED);
+    let answer = format!("{next} {asked} {running} {}", window.departures());
+    rooted!(&in(&mut realm) let mut value = js::jsval::UndefinedValue());
+    DOMString::from(answer).to_jsval(&mut realm, value.handle_mut());
+    args.rval().set(value.get());
+    true
+}
+
+/// See [`SHOWN_FUNCTION`].
+#[expect(unsafe_code)]
+unsafe extern "C" fn shown(cx: *mut RawJSContext, argc: libc::c_uint, vp: *mut JSVal) -> bool {
+    // SAFETY: The engine calls this native function with a valid context.
+    let mut cx = unsafe { SafeJSContext::from_ptr(NonNull::new(cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let mut realm = CurrentRealm::assert(&mut cx);
+    let argument = args.get(0).get();
+    let element = argument
+        .is_object()
+        .then(|| unsafe { root_from_object::<Element>(&mut realm, argument.to_object()) }.ok())
+        .flatten();
+    let mut answer = String::new();
+    if let Some(style) = element.and_then(|element| element.style(&mut realm)) {
+        for property in SHOWN_PROPERTIES {
+            answer += &style.computed_value_to_string(PropertyDeclarationId::Longhand(property));
+            answer.push('\n');
+        }
+        let background = style.get_background();
+        for color in [
+            style.get_inherited_text().color,
+            style.resolve_color(&background.background_color),
+        ] {
+            answer += &color.to_css_string();
+            answer.push('\n');
+        }
+        let mut pictures = background.background_image.0.iter();
+        if pictures.any(|picture| !matches!(picture, Image::None)) {
+            answer.push_str("picture");
+        }
+    }
+    rooted!(&in(&mut realm) let mut value = js::jsval::UndefinedValue());
+    DOMString::from(answer).to_jsval(&mut realm, value.handle_mut());
     args.rval().set(value.get());
     true
 }
@@ -527,6 +680,7 @@ impl RoutedPromiseListener<DomTypeHolder, Result<String, String>> for Window {
         response: Result<String, String>,
         promise: &RootedPromise,
     ) {
+        note_agent();
         match response {
             Ok(answer) => promise.resolve_native(cx, &DOMString::from(answer)),
             Err(message) => promise.reject_native(cx, &DOMString::from(message)),

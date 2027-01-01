@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use accesskit::{
-    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, Tree,
-    TreeId, TreeUpdate, Uuid as AccesskitUuid,
+    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, TreeId,
+    TreeInfo, TreeUpdate, Uuid as AccesskitUuid,
 };
 use dpi::PhysicalSize;
 use embedder_traits::{
@@ -25,7 +25,7 @@ use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::WebViewId;
+use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, HistoryTraversalSource, SessionHistoryTraversalRequest,
@@ -139,12 +139,16 @@ pub(crate) struct WebViewInner {
     focused: bool,
     animating: bool,
     cursor: Cursor,
+    /// Sanderling: while the mouse is on a scroll bar, the cursor that the page wants.
+    cursor_beside_bar: Option<Cursor>,
 
     /// The back / forward list of this WebView.
     back_forward_list: Vec<Url>,
 
     /// The current index in the back / forward list.
     back_forward_list_index: usize,
+    /// Sanderling: the accessibility tree of the document that [`WebView::url()`] is of.
+    url_accesskit_tree_id: Option<TreeId>,
 
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
@@ -204,8 +208,10 @@ impl WebView {
             focused: true,
             animating: false,
             cursor: Cursor::Pointer,
+            cursor_beside_bar: None,
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
+            url_accesskit_tree_id: None,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
             dropped_files: Vec::new(),
@@ -463,7 +469,32 @@ impl WebView {
         self.inner().cursor
     }
 
+    /// Sanderling: shows an arrow while the mouse is on a scroll bar, and then again what the page
+    /// wants.
+    pub(crate) fn set_mouse_on_scroll_bar(self, is_on_bar: bool) {
+        if is_on_bar {
+            let cursor = self.inner().cursor;
+            if self.inner().cursor_beside_bar.is_none() {
+                self.clone().change_cursor(Cursor::Default);
+                self.inner_mut().cursor_beside_bar = Some(cursor);
+            }
+        } else {
+            let cursor = self.inner_mut().cursor_beside_bar.take();
+            if let Some(cursor) = cursor {
+                self.change_cursor(cursor);
+            }
+        }
+    }
+
     pub(crate) fn set_cursor(self, new_value: Cursor) {
+        if let Some(cursor) = &mut self.inner_mut().cursor_beside_bar {
+            *cursor = new_value;
+            return;
+        }
+        self.change_cursor(new_value);
+    }
+
+    fn change_cursor(self, new_value: Cursor) {
         if self.inner().cursor == new_value {
             return;
         }
@@ -728,6 +759,9 @@ impl WebView {
                 servo.event_loop_waker().wake();
             }
         } else {
+            if matches!(event.event, InputEvent::MouseLeftViewport(..)) {
+                servo.paint().mouse_left(webview_id);
+            }
             servo
                 .constellation_proxy()
                 .send(EmbedderToConstellationMessage::ForwardInputEvent(
@@ -867,9 +901,21 @@ impl WebView {
             .request_screenshot(self.id(), rect, Box::new(callback));
     }
 
-    pub(crate) fn set_history(self, new_back_forward_list: Vec<ServoUrl>, new_index: usize) {
+    /// Sanderling: the accessibility tree of the document that [`Self::url()`] is of. After a
+    /// navigation the tree of the page before stays until the new page has described itself.
+    pub fn url_accesskit_tree_id(&self) -> Option<TreeId> {
+        self.inner().url_accesskit_tree_id
+    }
+
+    pub(crate) fn set_history(
+        self,
+        pipeline_id: PipelineId,
+        new_back_forward_list: Vec<ServoUrl>,
+        new_index: usize,
+    ) {
         {
             let mut inner_mut = self.inner_mut();
+            inner_mut.url_accesskit_tree_id = Some(pipeline_id.into());
             inner_mut.back_forward_list_index = new_index;
             inner_mut.back_forward_list = new_back_forward_list
                 .into_iter()
@@ -1105,7 +1151,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,
@@ -1129,7 +1175,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,
@@ -1141,6 +1187,12 @@ impl WebView {
     }
 
     pub(crate) fn process_accessibility_tree_update(&self, tree_update: TreeUpdate, epoch: Epoch) {
+        // Sanderling: from a page in a frame.
+        if epoch == Epoch::default() {
+            self.delegate()
+                .notify_accessibility_tree_update(self.clone(), tree_update);
+            return;
+        }
         if self
             .inner()
             .grafted_accesskit_tree_epoch
@@ -1205,6 +1257,13 @@ impl WebViewTrait for ServoRendererWebView {
     fn set_animating(&self, new_value: bool) {
         if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
             webview.set_animating(new_value);
+        }
+    }
+
+    fn set_mouse_on_scroll_bar(&self, is_on_bar: bool) {
+        if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
+            let servo = &webview.inner().servo;
+            servo.add_pending_scroll_bar_visit(self.id, is_on_bar);
         }
     }
 

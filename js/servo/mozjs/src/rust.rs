@@ -967,6 +967,30 @@ pub unsafe fn collect_early(cx: &mut crate::context::JSContext) -> bool {
     crate::engine::Cx::from_raw(cx.raw_cx()).collect_early()
 }
 
+pub use crate::engine::sampling;
+pub use crate::engine::SharedObjects;
+
+/// What a clone shares with what was cloned: memory and compiled WebAssembly. Its bytes do not say. It stays in this process.
+///
+/// # Safety
+/// `data` is of a buffer that is alive.
+pub unsafe fn shared_objects(
+    data: *const crate::jsapi::JSStructuredCloneData,
+) -> SharedObjects {
+    crate::engine::shared_objects(data)
+}
+
+/// Goes with the bytes that `data` got from another buffer.
+///
+/// # Safety
+/// `data` is of a buffer that is alive.
+pub unsafe fn set_shared_objects(
+    data: *mut crate::jsapi::JSStructuredCloneData,
+    shared: SharedObjects,
+) {
+    crate::engine::set_shared_objects(data, shared)
+}
+
 #[inline]
 pub unsafe fn get_object_class(obj: *mut JSObject) -> *const JSClass {
     crate::engine::object_class(obj)
@@ -1116,6 +1140,12 @@ pub fn describe_scripted_caller(cx: &crate::context::JSContext) -> Result<Script
     })
 }
 
+/// Whether the running script has muted errors: see [`CompileOptionsWrapper::set_muted_errors`].
+pub fn is_scripted_caller_muted(cx: &crate::context::JSContext) -> bool {
+    unsafe { crate::engine::Cx::from_raw(cx.raw_cx_no_gc()) }.is_caller_muted()
+}
+
+/// What to tell of an exception. For one that a script with muted errors threw this is only "Script error.", and the value is null.
 pub struct ErrorInfo {
     pub message: String,
     pub filename: String,

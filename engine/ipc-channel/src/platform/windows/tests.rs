@@ -51,7 +51,7 @@ fn files_can_be_shared_for_reading() {
 fn a_message_has_the_handles_it_says() {
     let shmem = OsIpcSharedMemory::from_bytes(b"hello");
     let handle = || dup_handle(&shmem.handle).unwrap();
-    for (channels, shmems) in [(0, 0), (0, 2), (1, 1), (u32::MAX, 1), (1, 0)] {
+    for (channels, shmems) in [(0, 0), (0, 2), (1, 1), (u32::MAX, 1)] {
         let message = OutOfBandMessage {
             ticket: deposit(vec![handle()]).unwrap(),
             channels,
@@ -60,6 +60,45 @@ fn a_message_has_the_handles_it_says() {
         };
         assert!(message.redeem().is_err(), "{channels} {shmems}");
     }
+}
+
+fn redeem_channel(handle: super::WinHandle) -> Result<Attachments, WinIpcError> {
+    OutOfBandMessage {
+        ticket: deposit(vec![handle]).unwrap(),
+        channels: 1,
+        ..OutOfBandMessage::default()
+    }
+    .redeem()
+}
+
+/// Pictures of the graphics card travel like this.
+#[test]
+fn something_of_the_system_arrives_but_is_no_channel() {
+    let shmem = OsIpcSharedMemory::from_bytes(b"hello");
+    let arrived = || {
+        let handle = dup_handle(&shmem.handle).unwrap();
+        redeem_channel(handle).unwrap().channels.remove(0)
+    };
+    let owned = arrived().to_sender().to_owned_handle().unwrap();
+    let handle = std::os::windows::io::IntoRawHandle::into_raw_handle(owned);
+    assert!(super::WinHandle::new(super::HANDLE(handle)) == shmem.handle);
+    assert!(arrived().to_sender().send(b"hello", vec![], vec![]).is_err());
+    assert!(arrived().to_receiver().recv().is_err());
+    // Neither is a channel something of the system.
+    let (sender, _receiver) = channel().unwrap();
+    let mut sender = redeem_channel(sender.handle).unwrap().channels.remove(0);
+    assert!(sender.to_sender().to_owned_handle().is_none());
+}
+
+#[test]
+fn files_do_not_arrive_as_channels() {
+    let path = std::env::temp_dir().join(format!("ipc-channel-{}-file", std::process::id()));
+    std::fs::write(&path, b"hello").unwrap();
+    let file = std::os::windows::io::IntoRawHandle::into_raw_handle(
+        std::fs::File::options().write(true).open(&path).unwrap(),
+    );
+    assert!(redeem_channel(super::WinHandle::new(super::HANDLE(file))).is_err());
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -244,4 +283,67 @@ fn who_else_has_it() {
     assert!(!memory.is_only_one());
     drop(message);
     assert!(memory.is_only_one());
+}
+
+#[test]
+fn a_message_cannot_be_larger_than_any_that_is_sent() {
+    let (sender, receiver) = channel().unwrap();
+    let flood = thread::spawn(move || {
+        for _ in 0..256 {
+            super::write_buf(&sender.handle, &[0xff; 64 * 1024]).unwrap();
+        }
+    });
+    loop {
+        let result = receiver.recv();
+        assert!(receiver.reader.borrow().read_buf.capacity() <= 4 * super::PIPE_BUFFER_SIZE);
+        match result {
+            Err(WinIpcError::BadMessage) => {},
+            Err(WinIpcError::ChannelClosed) => break,
+            _ => panic!("this is no message"),
+        }
+    }
+    flood.join().unwrap();
+}
+
+#[test]
+fn the_channel_goes_on_after_a_message_that_is_too_large() {
+    let (sender, receiver) = channel().unwrap();
+    super::write_buf(&sender.handle, &[0xff; 100]).unwrap();
+    assert!(matches!(receiver.recv(), Err(WinIpcError::BadMessage)));
+    // As large as they get without shared memory, and with it.
+    for size in [super::PIPE_BUFFER_SIZE - 9, super::PIPE_BUFFER_SIZE, 1_000_000] {
+        let data = vec![7; size];
+        thread::scope(|scope| {
+            scope.spawn(|| sender.send(&data, vec![], vec![]).unwrap());
+            assert!(receiver.recv().unwrap().data == data);
+        });
+    }
+}
+
+/// The handles of a message do not count for its limit, as there is room for them beside the data.
+#[test]
+fn thousands_of_handles_go_with_a_message() {
+    let (sender, receiver) = channel().unwrap();
+    for (regions, channels) in [(2000, 0), (0, 2000), (2000, 2000), (4096, 0)] {
+        for size in [10, super::PIPE_BUFFER_SIZE - 9, 1_000_000] {
+            let data = vec![7; size];
+            // As large as a picture with 100 by 100 pixels. All are the same, to save memory.
+            let memory = OsIpcSharedMemory::from_bytes(&[3; 40_000]);
+            let (port, _keep) = channel().unwrap();
+            let ports = (0..channels)
+                .map(|_| OsIpcChannel::Sender(port.clone()))
+                .collect();
+            let memories = vec![memory; regions];
+            let mut message = thread::scope(|scope| {
+                scope.spawn(|| sender.send(&data, ports, memories).unwrap());
+                receiver.recv().unwrap()
+            });
+            assert!(message.data == data);
+            assert_eq!(message.os_ipc_channels.len(), channels);
+            // They must not go away unused.
+            message.os_ipc_channels.iter_mut().for_each(|port| drop(port.to_sender()));
+            assert_eq!(message.os_ipc_shared_memory_regions.len(), regions);
+            assert_eq!(message.os_ipc_shared_memory_regions.last().map_or(3, |last| last[39_999]), 3);
+        }
+    }
 }

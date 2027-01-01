@@ -48,6 +48,7 @@ use crate::dom::testbinding::TestBindingCallback;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::types::Window;
 use crate::dom::xmlhttprequest::XHRTimeoutCallback;
+use crate::event_loop::recording::{self, Kind};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -586,6 +587,16 @@ impl OneshotTimers {
         self.schedule_timer_call();
     }
 
+    /// How long it takes until the next `setTimeout` of a script is due.
+    pub(crate) fn next_timeout(&self) -> Option<Duration> {
+        let timers = self.timers.borrow();
+        let next = timers.iter().rev().find(|timer| {
+            matches!(&timer.callback, OneshotTimerOrJsCallback::Js(task)
+                if task.data.is_interval == IsInterval::NonInterval)
+        })?;
+        Some(next.data.scheduled_for.saturating_duration_since(self.base_time()))
+    }
+
     fn base_time(&self) -> Instant {
         let offset = self.suspension_offset.get();
         match self.suspended_since.get() {
@@ -992,13 +1003,18 @@ fn invoke_js_timer(
     global: &GlobalScope,
     timers: &JsTimers,
 ) {
-    // step 9.2 can be ignored, because we proactively prevent execution
-    // of this task when its scheduled execution is canceled.
+    // Step 9.2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort
+    // these steps.
+    // Timers that are due at the same time run together, and one can cancel the next.
+    if !timers.active_timers.borrow().contains_key(&data.handle) {
+        return;
+    }
 
     // prep for step ? in nested set_timeout_or_interval calls
     timers.nesting_level.set(data.nesting_level);
 
     let _guard = ScriptThread::user_interacting_guard();
+    let _note = recording::note(Kind::Timer, || ("timer".into(), String::new()));
     match callback {
         RootedInternalTimerCallback::StringTimerCallback(ref code_str, ref fetch_info) => {
             // Step 6.4. Let settings object be global's relevant settings object.

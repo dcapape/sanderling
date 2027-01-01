@@ -4,11 +4,12 @@ A web browser written in Rust, built on the Servo engine.
 
 This is not an official build. It is made for mi-os, with changes that its
 authors have not reviewed: https://github.com/dcapape/sanderling/tree/mi-os
-On mi-os pages run WITHOUT the sandbox, which that system does not have yet.
+On versions of mi-os that cannot hold the sandbox, pages run WITHOUT it.
 
 THIS IS A PREVIEW. DO NOT USE IT FOR BANKING, PASSWORDS OR ANYTHING PRIVATE.
-Pages run in a sandbox, but that is new, and drawing and video still happen
-outside of it. A malicious page that finds a bug there could reach your files.
+Pages run in a sandbox, but that is new, and putting the finished page
+on the screen still happens outside of it. A malicious page that finds a bug there
+could reach your files.
 
 This copy does not update itself either. The one from the setup program does.
 

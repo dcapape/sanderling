@@ -55,6 +55,10 @@ pub(crate) struct DocumentOverlayHandler {
     dialog_pointerdown_target: MutNullableDom<HTMLDialogElement>,
     /// <https://html.spec.whatwg.org/multipage/#popover-pointerdown-target>
     popover_pointerdown_target: MutNullableDom<HTMLElement>,
+    /// The topmost popover when a mouse button was last pressed.
+    popover_open_at_pointerdown: MutNullableDom<HTMLElement>,
+    /// The topmost dialog when a mouse button was last pressed.
+    dialog_open_at_pointerdown: MutNullableDom<HTMLDialogElement>,
     /// <https://html.spec.whatwg.org/multipage/#hiding-popover-nesting-count>
     hiding_popover_nesting_count: Cell<u32>,
     /// <https://html.spec.whatwg.org/multipage/#showing-popover>
@@ -74,6 +78,8 @@ impl DocumentOverlayHandler {
             open_dialogs_list: Default::default(),
             dialog_pointerdown_target: Default::default(),
             popover_pointerdown_target: Default::default(),
+            popover_open_at_pointerdown: Default::default(),
+            dialog_open_at_pointerdown: Default::default(),
             hiding_popover_nesting_count: Default::default(),
             showing_popover: Default::default(),
             hint_stack_parent: Default::default(),
@@ -517,6 +523,22 @@ impl DocumentOverlayHandler {
         self.dialog_pointerdown_target.set(dialog);
     }
 
+    pub(crate) fn remember_what_is_open_at_pointerdown(&self, no_gc: &NoGC) {
+        self.popover_open_at_pointerdown
+            .set(self.find_the_topmost_auto_or_hint_popover(no_gc).as_deref());
+        self.dialog_open_at_pointerdown
+            .set(self.topmost_open_dialog().as_deref());
+    }
+
+    /// Whether a popover or dialog was opened since a mouse button was pressed, such as a menu that
+    /// the page opens for `contextmenu`.
+    pub(crate) fn has_opened_something_since_pointerdown(&self, no_gc: &NoGC) -> bool {
+        let popover = self.find_the_topmost_auto_or_hint_popover(no_gc);
+        let dialog = self.topmost_open_dialog();
+        (popover.is_some() && popover != self.popover_open_at_pointerdown.get()) ||
+            (dialog.is_some() && dialog != self.dialog_open_at_pointerdown.get())
+    }
+
     pub(crate) fn popover_pointerdown_target(&self) -> Option<DomRoot<HTMLElement>> {
         self.popover_pointerdown_target.get()
     }
@@ -822,6 +844,17 @@ impl DocumentOverlayHandler {
                     .pop()
             })
             .map(|popover| popover.as_rooted())
+    }
+
+    /// Sanderling: the popovers of all kinds that are open.
+    pub(crate) fn open_popovers(&self) -> Vec<DomRoot<HTMLElement>> {
+        self.top_layer
+            .borrow()
+            .iter()
+            .filter(|element| element.popover_visibility_state_showing())
+            .filter_map(|element| element.downcast::<HTMLElement>())
+            .map(DomRoot::from_ref)
+            .collect()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#auto-popover-list>

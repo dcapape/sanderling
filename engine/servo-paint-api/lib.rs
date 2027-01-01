@@ -14,7 +14,7 @@ use euclid::{Rect, Scale, Size2D};
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use smallvec::SmallVec;
@@ -24,6 +24,7 @@ use webrender_api::{DocumentId, FontInstancePlatformOptions, FontVariation};
 
 pub mod display_list;
 pub mod rendering_context;
+pub mod scroll_bars;
 pub mod viewport_description;
 
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ use euclid::default::Size2D as UntypedSize2D;
 use profile_traits::mem::{OpaqueSender, ReportsChan};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
-    self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
+    self, GenericCallback, GenericSender, GenericSharedMemory, SendError,
 };
 pub use webrender_api::ExternalImageSource;
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
@@ -125,6 +126,8 @@ pub enum PaintMessage {
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
     NewWebRenderFrameReady(PainterId, DocumentId, bool),
+    /// Sanderling: the process that draws for this painter is gone, and whether it was able to draw.
+    DrawingProcessEnded(PainterId, bool),
     /// Script or the Constellation is notifying the renderer that a Pipeline has finished
     /// shutting down. The renderer will not discard the Pipeline until both report that
     /// they have fully shut it down, to avoid recreating it due to any subsequent
@@ -158,15 +161,18 @@ pub enum PaintMessage {
     /// complete, with its pictures and fonts.
     VisibleAreaReport(WebViewId, PipelineId, VisibleArea),
     /// Inform WebRender of a new display list for the given pipeline.
+    /// Sanderling: inline `display_list_info` and `display_list_data` instead of creating
+    /// two throwaway one-shot channels per frame (`ipc-channel` already moves large payloads
+    /// through shared memory automatically).
     SendDisplayList {
         /// The [`WebViewId`] that this display list belongs to.
         webview_id: WebViewId,
         /// A descriptor of this display list used to construct this display list from raw data.
         display_list_descriptor: BuiltDisplayListDescriptor,
-        /// A [`GenericReceiver`] used to send the [`PaintDisplayListInfo`].
-        display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
-        /// A [`GenericReceiver`] used to send the serialized  version of `DisplayListPayload.
-        display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
+        /// Paint-side metadata for this display list.
+        display_list_info: Box<PaintDisplayListInfo>,
+        /// The serialized version of `DisplayListPayload`.
+        display_list_data: SerializableDisplayListPayload,
     },
     /// Ask the renderer to generate a frame for the current set of display lists
     /// for the given `WebViewId`s that have been sent to the renderer.
@@ -174,6 +180,8 @@ pub enum PaintMessage {
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
+    /// Sanderling: the same for a canvas with WebGL. The process with WebGL gets no other names.
+    GenerateWebGLImageKey(WebViewId, GenericSender<ImageKey>),
     /// Sanderling: create this many image keys, but at most [`MAX_IMAGE_KEYS`].
     GenerateImageKeys(WebViewId, usize, GenericSender<Vec<ImageKey>>),
     /// The same as the above but it will be forwarded to the pipeline instead
@@ -366,8 +374,8 @@ impl CrossProcessPaintApi {
     }
 
     /// Inform WebRender of a new display list for the given pipeline.
-    /// We send the `PaintDisplayListInfo` and `DisplayListPayload` separately to not overwhelm
-    /// the ipc_channel (see <https://github.com/servo/servo/pull/36484>)
+    /// Sanderling: send the info and payload inline in a single message to avoid creating two
+    /// throwaway IPC channels (and Windows named pipes) on every frame.
     #[servo_tracing::instrument(skip_all)]
     pub fn send_display_list(
         &self,
@@ -376,30 +384,17 @@ impl CrossProcessPaintApi {
         list: BuiltDisplayList,
     ) {
         let (display_list_data, display_list_descriptor) = list.into_data();
-        let (display_list_data_sender, display_list_data_receiver) =
-            generic_channel::channel().unwrap();
-        let (display_list_info_sender, display_list_info_receiver) =
-            generic_channel::channel().unwrap();
-        if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
-            webview_id,
-            display_list_descriptor,
-            display_list_info_receiver,
-            display_list_data_receiver,
-        }) {
-            warn!("Error sending display list: {}", e);
-        }
-
-        if let Err(error) = display_list_info_sender.send(display_list_info.clone()) {
-            warn!("Error sending display list info: {error}. Not sending the rest");
-            return;
-        }
         let display_list_data = SerializableDisplayListPayload {
             items_data: display_list_data.items_data,
             spatial_tree: display_list_data.spatial_tree,
         };
-
-        if let Err(error) = display_list_data_sender.send(display_list_data) {
-            warn!("Error sending display list: {error}");
+        if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
+            webview_id,
+            display_list_descriptor,
+            display_list_info: Box::new(display_list_info.clone()),
+            display_list_data,
+        }) {
+            warn!("Error sending display list: {}", e);
         }
     }
 
@@ -428,6 +423,15 @@ impl CrossProcessPaintApi {
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.0
             .send(PaintMessage::GenerateImageKey(webview_id, sender))
+            .ok()?;
+        receiver.recv().ok()
+    }
+
+    /// Added for Sanderling: create an image key for WebGL. Blocks until it is available.
+    pub fn generate_webgl_image_key_blocking(&self, webview_id: WebViewId) -> Option<ImageKey> {
+        let (sender, receiver) = generic_channel::channel()?;
+        self.0
+            .send(PaintMessage::GenerateWebGLImageKey(webview_id, sender))
             .ok()?;
         receiver.recv().ok()
     }
@@ -638,7 +642,12 @@ struct WebRenderExternalImageIdManagerInner {
     /// Id generator for the next external image identifier.
     next_image_id: u64,
     secret: RandomState,
+    /// Sanderling: names of images for WebGL that it has not used yet.
+    webgl_keys: FxHashSet<ImageKey>,
 }
+
+/// Sanderling: far more than a page has canvases that are just being made.
+const MOST_WEBGL_KEYS: usize = 16384;
 
 #[derive(Default, Clone)]
 pub struct WebRenderExternalImageIdManager(Arc<RwLock<WebRenderExternalImageIdManagerInner>>);
@@ -657,6 +666,19 @@ impl WebRenderExternalImageIdManager {
         };
         inner.external_images.insert(key, handler_type);
         key
+    }
+
+    /// Sanderling: WebGL may make an image with this name, once.
+    pub fn expect_webgl_key(&self, key: ImageKey) {
+        let mut inner = self.0.write();
+        if inner.webgl_keys.len() < MOST_WEBGL_KEYS {
+            inner.webgl_keys.insert(key);
+        }
+    }
+
+    /// Sanderling: whether WebGL may make an image with this name. After that it may not again.
+    pub fn take_webgl_key(&self, key: &ImageKey) -> bool {
+        self.0.write().webgl_keys.remove(key)
     }
 
     pub fn remove(&mut self, key: &ExternalImageId) {
@@ -802,8 +824,12 @@ pub enum ImageUpdate {
         SerializableImageData,
         bool, /* is_animated_image */
     ),
+    /// Sanderling: make room for a picture that a display list makes from a part of a page.
+    AddSnapshot(ImageKey),
     /// Delete a previously registered image registration.
     DeleteImage(ImageKey),
+    /// Sanderling: for those of `AddSnapshot`.
+    DeleteSnapshot(ImageKey),
     /// Update an existing image registration.
     UpdateImage(
         ImageKey,
@@ -828,6 +854,10 @@ impl Debug for ImageUpdate {
                 .field(image_desc)
                 .field(is_animated_image)
                 .finish(),
+            Self::AddSnapshot(image_key) => f.debug_tuple("AddSnapshot").field(image_key).finish(),
+            Self::DeleteSnapshot(image_key) => {
+                f.debug_tuple("DeleteSnapshot").field(image_key).finish()
+            },
             Self::DeleteImage(image_key) => f.debug_tuple("DeleteImage").field(image_key).finish(),
             Self::UpdateImage(image_key, image_desc, _, epoch) => f
                 .debug_tuple("UpdateImage")
@@ -875,6 +905,8 @@ pub trait WebViewTrait {
     fn id(&self) -> WebViewId;
     fn screen_geometry(&self) -> Option<ScreenGeometry>;
     fn set_animating(&self, new_value: bool);
+    /// Sanderling: over a scroll bar the mouse is an arrow, whatever the page has below it.
+    fn set_mouse_on_scroll_bar(&self, is_on_bar: bool);
     /// Notify the embedding layer that this `WebView`'s viewport geometry changed — its size, page
     /// or pinch zoom, or HiDPI scale — so it can refresh geometry, such as the accessibility root
     /// node, that the embedder derives from the viewport rather than from a pipeline update.

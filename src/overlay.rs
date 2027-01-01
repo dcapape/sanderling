@@ -2,6 +2,7 @@
 //! the right-click menu, colours, and messages.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use sanderling::extensions::{MenuEntry, MenuKind};
 use serde_json::Value;
@@ -15,27 +16,33 @@ use url::Url;
 use vello_cpu::kurbo::{Point, Rect, Vec2};
 use winit::window::Theme;
 
+use crate::address;
 use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
-use crate::strip::{self, draw_lines, rounded, scaled};
+use crate::parts::{Kind, Part, RowState};
+use crate::question::{self, Consent, Question};
+use crate::screen_chooser::{Picked, ScreenChooser};
+use crate::strip::{self, Colors, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
 
 const ROW: f64 = 26.0;
-const LINE: f64 = 20.0;
+pub const LINE: f64 = 20.0;
 const PADDING: f64 = 6.0;
 const INDENT: f64 = 14.0;
-const DIALOG_WIDTH: f64 = 420.0;
-const DIALOG_PADDING: f64 = 20.0;
-const BUTTON: (f64, f64) = (84.0, 30.0);
+pub const DIALOG_WIDTH: f64 = 420.0;
+pub const DIALOG_PADDING: f64 = 20.0;
+pub const BUTTON: (f64, f64) = (84.0, 30.0);
 const FIELD: f64 = 32.0;
 const NARROWEST: f64 = 120.0;
 const WIDEST: f64 = 480.0;
 /// Pages choose how long their messages are.
-const LONGEST_MESSAGE: usize = 2000;
-const MOST_LINES: usize = 20;
+pub const LONGEST_MESSAGE: usize = 2000;
+pub const MOST_LINES: usize = 20;
 const LONGEST_LABEL: usize = 200;
+/// How many letters of the selected text the menu shows.
+const LONGEST_SEARCH: usize = 30;
 
 /// The window that an overlay is on. Lengths are in pixels of the screen.
 #[derive(Clone, Copy)]
@@ -56,6 +63,8 @@ pub enum Outcome {
     Closed,
     /// Closed, and this is to open in a new tab.
     Open(Url),
+    /// The same for a search, which the user wants to see at once.
+    Search(Url),
     /// The same in a new window, which can be a private one.
     OpenWindow(Url, bool),
     /// Puts an address into the clipboard.
@@ -64,10 +73,23 @@ pub enum Outcome {
     /// page with the second address.
     SaveLink(WebViewId, Url),
     SaveFile(WebViewId, Url, Url),
+    /// Closed, and the picture itself is to go into the clipboard. The addresses are as above.
+    CopyPicture(WebViewId, Url, Url),
     SavePage,
     /// Closed, and this item of an extension was chosen.
     Extension(ExtensionClick),
+    /// Closed, and this address is to go to its app.
+    OpenApp(Url),
+    /// Closed, and this is what the user says to a page that wants devices. The numbers are those of
+    /// the devices that were chosen, one for each kind.
+    Consent(WebViewId, Consent, Vec<usize>),
+    /// Closed, and the page gets the screen or window with this number, or none.
+    Share(WebViewId, Option<usize>),
 }
+
+/// A click or a key this soon after a question has come was meant for the page. So are those that
+/// follow it fast, as in a game.
+const CALM: Duration = Duration::from_millis(500);
 
 pub struct ExtensionClick {
     pub page: WebViewId,
@@ -99,6 +121,11 @@ enum Action {
     /// Opens the link in a new window, which can be a private one.
     Window(bool),
     Save(Saved),
+    CopyPicture,
+    SearchText,
+    SearchPicture,
+    /// Puts the address of a video or sound into the clipboard.
+    CopyAddress(Saved),
     /// An item of an extension, by its index. A group opens and closes.
     Extension(usize),
     Group(usize),
@@ -117,24 +144,40 @@ enum Saved {
 }
 
 impl Saved {
-    /// What can be saved where a menu was opened.
-    fn all(info: &ContextMenuElementInformation) -> Vec<(Self, &'static str)> {
+    /// What can be saved or copied where a menu was opened.
+    fn all(info: &ContextMenuElementInformation) -> Vec<(Action, &'static str)> {
         let mut all = Vec::new();
-        // Those of videos that scripts put together lead nowhere.
-        let is_file = |url: &Option<Url>| {
+        let has_address = |url: &Option<Url>| {
             (url.as_ref()).is_some_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
         };
-        if is_file(&info.link_url) {
-            all.push((Self::Link, "Save link as…"));
+        let is_stream = info.flags.contains(ContextMenuElementInformationFlags::Stream);
+        // Scripts can keep a whole file under such an address too.
+        let is_file = |url: &Option<Url>| {
+            let is_kept = url.as_ref().is_some_and(|url| matches!(url.scheme(), "blob" | "data"));
+            !is_stream && (has_address(url) || is_kept)
+        };
+        if has_address(&info.link_url) {
+            all.push((Action::Save(Self::Link), "Save link as…"));
         }
         if info.image_url.is_some() {
-            all.push((Self::Picture, "Save image as…"));
+            all.push((Action::Save(Self::Picture), "Save image as…"));
+            all.push((Action::CopyPicture, "Copy image"));
         }
+        let is_video = info.video_url.is_some();
         if is_file(&info.video_url) {
-            all.push((Self::Video, "Save video as…"));
+            all.push((Action::Save(Self::Video), "Save video as…"));
+        } else if is_stream && is_video {
+            // So that nobody looks for it.
+            all.push((Action::None, "Save video as… (a stream, not a file)"));
+        }
+        if !is_stream && has_address(&info.video_url) {
+            all.push((Action::CopyAddress(Self::Video), "Copy video link"));
         }
         if is_file(&info.audio_url) {
-            all.push((Self::Sound, "Save audio as…"));
+            all.push((Action::Save(Self::Sound), "Save audio as…"));
+        }
+        if !is_stream && has_address(&info.audio_url) {
+            all.push((Action::CopyAddress(Self::Sound), "Copy audio link"));
         }
         let has_text = info.selection.as_ref().is_some_and(|text| !text.is_empty())
             || (info.flags).intersects(
@@ -142,7 +185,7 @@ impl Saved {
                     | ContextMenuElementInformationFlags::Selection,
             );
         if all.is_empty() && !has_text && info.video_url.is_none() && info.audio_url.is_none() {
-            all.push((Self::Page, "Save page as…"));
+            all.push((Action::Save(Self::Page), "Save page as…"));
         }
         all
     }
@@ -168,12 +211,16 @@ enum Content {
         field: TextField,
         buttons: Vec<Rect>,
     },
+    Question(question::Asked),
+    /// The screens and windows that a page can get.
+    Screens(ScreenChooser),
 }
 
 pub struct Overlay {
-    /// The page that it belongs to.
-    pub page: WebViewId,
-    id: EmbedderControlId,
+    /// The page that it belongs to. None if the tab has none.
+    pub page: Option<WebViewId>,
+    /// None if no page has asked for it.
+    id: Option<EmbedderControlId>,
     canvas: Canvas,
     room: Room,
     /// On the window, in pixels of the screen.
@@ -183,6 +230,9 @@ pub struct Overlay {
     chosen: Option<usize>,
     /// How far a list has scrolled.
     offset: f64,
+    /// For what the browser itself asks: since when it has been on the screen without a click or a
+    /// key that was not meant for it.
+    calm_since: Option<Instant>,
     is_drawn: bool,
 }
 
@@ -254,6 +304,7 @@ impl Overlay {
                 // Not in the side panel, whose pages are those of extensions.
                 if can_inspect {
                     add_saving(&mut rows, menu.element_info());
+                    add_searches(&mut rows, menu.element_info());
                     rows.push(menu_row(&ContextMenuItem::Separator));
                     rows.push(Row {
                         label: "Inspect element".into(),
@@ -301,8 +352,8 @@ impl Overlay {
         };
         Some(
             Self {
-                page,
-                id,
+                page: Some(page),
+                id: Some(id),
                 canvas: Canvas::new(window),
                 room,
                 place,
@@ -310,14 +361,109 @@ impl Overlay {
                 rows,
                 chosen,
                 offset: 0.0,
+                calm_since: None,
                 is_drawn: false,
             }
             .with_chosen_in_sight(),
         )
     }
 
+    /// A question of the browser about a page.
+    pub fn ask(
+        page: Option<WebViewId>,
+        question: Question,
+        window: Rc<WindowRenderingContext>,
+        fonts: &mut Fonts,
+        room: Room,
+    ) -> Self {
+        let (asked, size) = question::Asked::new(question, fonts, room);
+        Self::of_browser(page, Content::Question(asked), size, window, room)
+    }
+
+    /// Lets the user choose a screen or a window for a page.
+    pub fn choose_screen(
+        page: WebViewId,
+        chooser: ScreenChooser,
+        window: Rc<WindowRenderingContext>,
+        room: Room,
+    ) -> Self {
+        let size = chooser.size();
+        Self::of_browser(Some(page), Content::Screens(chooser), size, window, room)
+    }
+
+    fn of_browser(
+        page: Option<WebViewId>,
+        content: Content,
+        (width, height): (f64, f64),
+        window: Rc<WindowRenderingContext>,
+        room: Room,
+    ) -> Self {
+        let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
+        Self {
+            page,
+            id: None,
+            canvas: Canvas::new(window),
+            room,
+            place: centered(width, height, room),
+            content: Some(content),
+            rows: Vec::new(),
+            chosen: None,
+            offset: 0.0,
+            calm_since: None,
+            is_drawn: false,
+        }
+    }
+
     pub fn is(&self, id: EmbedderControlId) -> bool {
-        self.id == id
+        self.id == Some(id)
+    }
+
+    /// Whether it is about a link for another app.
+    pub fn is_app_question(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_app())
+    }
+
+    /// Whether the browser itself asks or says something.
+    pub fn is_question(&self) -> bool {
+        matches!(self.content, Some(Content::Question(_)))
+    }
+
+    /// Whether the page waits for a camera, a microphone or a screen.
+    pub fn is_consent(&self) -> bool {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.is_consent(),
+            content => matches!(content, Some(Content::Screens(_))),
+        }
+    }
+
+    pub fn is_screens(&self) -> bool {
+        matches!(self.content, Some(Content::Screens(_)))
+    }
+
+    fn is_of_browser(&self) -> bool {
+        matches!(self.content, Some(Content::Question(_) | Content::Screens(_)))
+    }
+
+    /// Another tab is on the screen now.
+    pub fn hidden(&mut self) {
+        self.calm_since = None;
+    }
+
+    /// Has the next click or key wait again before it can be an answer.
+    pub fn calm_down(&mut self) {
+        self.calm_since = self.calm_since.map(|_| Instant::now());
+    }
+
+    /// Whether a click or a key now can be an answer. If not, that has to wait once more.
+    fn is_calm(&mut self) -> bool {
+        if !self.is_of_browser() {
+            return true;
+        }
+        let is_calm = (self.calm_since).is_some_and(|since| since.elapsed() >= CALM);
+        if !is_calm && self.calm_since.is_some() {
+            self.calm_since = Some(Instant::now());
+        }
+        is_calm
     }
 
     pub fn is_closed(&self) -> bool {
@@ -326,7 +472,22 @@ impl Overlay {
 
     /// Messages stay until they are answered. Clicking elsewhere closes the others.
     pub fn is_dialog(&self) -> bool {
-        matches!(self.content, Some(Content::Dialog { .. }))
+        matches!(self.content, Some(Content::Dialog { .. })) || self.is_of_browser()
+    }
+
+    /// What a program says to a message of a page.
+    pub fn answer_dialog(&mut self, accepts: bool, text: Option<&str>) {
+        // Not what the browser asks.
+        let taken = self.content.take_if(|content| matches!(content, Content::Dialog { .. }));
+        if let Some(Content::Dialog { mut dialog, .. }) = taken {
+            if let (SimpleDialog::Prompt(prompt), Some(text)) = (&mut dialog, text) {
+                prompt.set_current_value(text);
+            }
+            match accepts {
+                true => dialog.confirm(),
+                false => dialog.dismiss(),
+            }
+        }
     }
 
     pub fn is_select(&self) -> bool {
@@ -385,6 +546,15 @@ impl Overlay {
             self.is_drawn &= !is_changed;
             return is_changed;
         }
+        let is_changed = match &mut self.content {
+            Some(Content::Question(asked)) => asked.mouse_moved(inside),
+            Some(Content::Screens(chooser)) => chooser.mouse_moved(inside),
+            _ => false,
+        };
+        if is_changed {
+            self.is_drawn = false;
+            return true;
+        }
         let row = self.row_at(point);
         if row.is_none() && (self.is_dialog() || self.contains(point)) {
             return false;
@@ -408,9 +578,33 @@ impl Overlay {
                 Outcome::Stays
             };
         }
+        // Choosing does nothing yet.
+        let has_chosen = match &mut self.content {
+            Some(Content::Question(asked)) => asked.choose_at(inside),
+            Some(Content::Screens(chooser)) => chooser.choose_at(inside),
+            _ => false,
+        };
+        self.is_drawn &= !has_chosen;
+        if has_chosen || !self.is_calm() {
+            return Outcome::Stays;
+        }
+        match &self.content {
+            Some(Content::Question(asked)) => {
+                return match asked.button_at(inside) {
+                    Some(button) => self.answer(button),
+                    None => Outcome::Stays,
+                };
+            }
+            Some(Content::Screens(chooser)) => {
+                return match chooser.button_at(inside) {
+                    Some(picked) => self.share(picked),
+                    None => Outcome::Stays,
+                };
+            }
+            _ => {}
+        }
         if let Some(Content::Dialog { buttons, .. }) = &self.content {
-            let (x, y) = self.inside(point);
-            let button = buttons.iter().position(|button| button.contains((x, y)));
+            let button = buttons.iter().position(|button| button.contains(inside));
             return match button {
                 Some(0) => self.accept(),
                 Some(_) => self.dismiss(),
@@ -426,8 +620,150 @@ impl Overlay {
         }
     }
 
+    /// The user has pressed a button of a question.
+    fn answer(&mut self, button: usize) -> Outcome {
+        match self.content.take() {
+            Some(Content::Question(asked)) => asked.answer(self.page, button),
+            _ => Outcome::Closed,
+        }
+    }
+
+    fn share(&mut self, picked: Picked) -> Outcome {
+        self.content = None;
+        let number = match picked {
+            Picked::Source(number) => Some(number),
+            Picked::Cancel => None,
+        };
+        self.page.map_or(Outcome::Closed, |page| Outcome::Share(page, number))
+    }
+
+    pub fn is_color(&self) -> bool {
+        matches!(self.content, Some(Content::Color { .. }))
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The rows of a list by their numbers, without the lines between them. The buttons of a message
+    /// are 0 and 1, its text box is 2, and its lines start at 10. For those of a colour see there.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.room.scale);
+        let width = self.place.width() / scale;
+        let part = |id, kind, name: &str, place| Part::new(id, kind, name, place, corner, scale);
+        let (lines, buttons, labels) = match &self.content {
+            Some(Content::Color { picker, .. }) => return picker.pieces(corner, scale),
+            Some(Content::Dialog { lines, buttons, .. }) => (lines, buttons, ["OK", "Cancel"]),
+            Some(Content::Question(asked)) => return asked.parts(corner, scale),
+            Some(Content::Screens(chooser)) => return chooser.parts(corner, scale),
+            _ => {
+                let rows = self.rows.iter().enumerate();
+                let rows = rows.filter(|(_, row)| row.action != Action::Separator);
+                return rows
+                    .map(|(index, row)| {
+                        let top = PADDING + index as f64 * ROW - self.offset;
+                        let state = RowState {
+                            is_chosen: self.chosen == Some(index),
+                            is_checked: (row.sign == Some(Sign::Checked)).then_some(true),
+                            is_open: match row.sign {
+                                Some(Sign::Open) => Some(true),
+                                Some(Sign::Closed) => Some(false),
+                                _ => None,
+                            },
+                        };
+                        let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+                        part(index, Kind::Row(state), &row.label, place).enabled(is_choice(row.action))
+                    })
+                    .collect();
+            }
+        };
+        let mut parts = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let top = DIALOG_PADDING + index as f64 * LINE;
+            let place = Rect::new(DIALOG_PADDING, top, width - DIALOG_PADDING, top + LINE);
+            parts.push(part(10 + index, Kind::Text, &line.text, place));
+        }
+        if let Some(Content::Dialog {
+            dialog: SimpleDialog::Prompt(_),
+            field,
+            ..
+        }) = &self.content
+        {
+            let place = prompt_area(buttons[0], width);
+            parts.push(Part::field(PROMPT, "Answer", field, place, corner, scale));
+        }
+        for (index, place) in buttons.iter().enumerate() {
+            parts.push(part(index, Kind::Button, labels[index], *place));
+        }
+        parts
+    }
+
+    /// The number of the text box, if there is one.
+    pub fn field_id(&self) -> Option<usize> {
+        match &self.content {
+            Some(Content::Color { .. }) => Some(color_picker::FIELD_ID),
+            Some(Content::Dialog {
+                dialog: SimpleDialog::Prompt(_),
+                ..
+            }) => Some(PROMPT),
+            _ => None,
+        }
+    }
+
+    /// Chooses another colour with the arrow keys.
+    pub fn nudge(&mut self, id: usize, right: f64, up: f64) {
+        if let Some(Content::Color { picker, .. }) = &mut self.content {
+            picker.nudge(id, right, up);
+            self.is_drawn = false;
+        }
+    }
+
+    /// Takes a row by its number.
+    pub fn choose(&mut self, index: usize) -> Outcome {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            // Enter on what is chosen already shares it.
+            let is_again = chooser.is_chosen(index);
+            if !is_again && chooser.choose(index) {
+                self.is_drawn = false;
+                return Outcome::Stays;
+            }
+            return if is_again { self.accept() } else { Outcome::Stays };
+        }
+        if self.rows.get(index).is_none_or(|row| !is_choice(row.action)) {
+            return Outcome::Stays;
+        }
+        self.chosen = Some(index);
+        self.accept()
+    }
+
+    /// Goes to the first or the last row that can be chosen.
+    pub fn step_to_end(&mut self, last: bool) {
+        self.chosen = None;
+        self.step(!last);
+    }
+
+    /// Goes on by as many rows as show.
+    pub fn step_page(&mut self, forward: bool) {
+        let rows = (self.place.height() / self.room.scale - 2.0 * PADDING) / ROW;
+        for _ in 1..(rows as usize).max(2) {
+            self.step(forward);
+        }
+    }
+
     pub fn scroll(&mut self, pixels: f64) {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            self.is_drawn &= !chooser.scroll(pixels / self.room.scale);
+            return;
+        }
         self.set_offset(self.offset - pixels / self.room.scale);
+    }
+
+    /// Has something with this number in sight, before the keys go to it.
+    pub fn reveal(&mut self, id: usize) {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            chooser.reveal(id);
+            self.is_drawn = false;
+        }
     }
 
     /// Goes to the next or previous row that can be chosen.
@@ -473,6 +809,27 @@ impl Overlay {
             self.toggle(index);
             return Outcome::Stays;
         }
+        // A held key comes again and again, and never gets there.
+        if !self.is_calm() {
+            return Outcome::Stays;
+        }
+        match &self.content {
+            // Nobody lets a page look into the room by a key that was meant for something else: one
+            // has to go to a button first.
+            Some(Content::Question(asked)) if asked.is_consent() => return Outcome::Stays,
+            Some(Content::Question(_)) => return self.answer(0),
+            Some(Content::Screens(chooser)) => {
+                return match chooser.accept() {
+                    Some(picked) => self.share(picked),
+                    None => Outcome::Stays,
+                };
+            }
+            _ => {}
+        }
+        // Pages have asked for all the others.
+        let Some(owner) = self.page else {
+            return self.dismiss();
+        };
         match (self.content.take(), action) {
             (Some(Content::Menu { menu, .. }), Some(Action::Inspect)) => {
                 let point = menu.position().min.to_f32();
@@ -483,7 +840,7 @@ impl Overlay {
                 let entry = &entries[index];
                 if let MenuKind::Item { id, .. } = &entry.kind {
                     let click = ExtensionClick {
-                        page: self.page,
+                        page: owner,
                         extension_id: entry.extension_id.clone(),
                         item: id.clone(),
                         info: menu.element_info().clone(),
@@ -512,7 +869,7 @@ impl Overlay {
                 let url = match what {
                     Saved::Page => return Outcome::SavePage,
                     Saved::Link => match info.link_url {
-                        Some(url) => return Outcome::SaveLink(self.page, url),
+                        Some(url) => return Outcome::SaveLink(owner, url),
                         None => None,
                     },
                     Saved::Picture => info.image_url,
@@ -522,7 +879,41 @@ impl Overlay {
                 let page = info.frame.map(|(_, url)| url).or(info.page_url);
                 if let Some(url) = url {
                     let page = page.unwrap_or_else(|| url.clone());
-                    return Outcome::SaveFile(self.page, url, page);
+                    return Outcome::SaveFile(owner, url, page);
+                }
+            }
+            (Some(Content::Menu { menu, .. }), Some(Action::CopyPicture)) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                if let Some(url) = info.image_url {
+                    let page = info.frame.map(|(_, url)| url).or(info.page_url);
+                    let page = page.unwrap_or_else(|| url.clone());
+                    return Outcome::CopyPicture(owner, url, page);
+                }
+            }
+            (
+                Some(Content::Menu { menu, .. }),
+                Some(action @ (Action::SearchText | Action::SearchPicture)),
+            ) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                let search = match action {
+                    Action::SearchText => text_search(&info).map(|(url, _)| url),
+                    _ => picture_search(&info).map(|(url, _)| url),
+                };
+                if let Some(url) = search {
+                    return Outcome::Search(url);
+                }
+            }
+            (Some(Content::Menu { menu, .. }), Some(Action::CopyAddress(what))) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                let url = match what {
+                    Saved::Video => info.video_url,
+                    _ => info.audio_url,
+                };
+                if let Some(url) = url {
+                    return Outcome::Copy(url);
                 }
             }
             (Some(Content::Menu { menu, .. }), Some(Action::Window(is_private))) => {
@@ -598,6 +989,8 @@ impl Overlay {
     pub fn dismiss(&mut self) -> Outcome {
         match self.content.take() {
             Some(Content::Dialog { dialog, .. }) => dialog.dismiss(),
+            Some(Content::Question(asked)) => return asked.dismiss(self.page),
+            Some(Content::Screens(_)) => return self.share(Picked::Cancel),
             // Keeps what was selected before.
             Some(Content::Select(select)) => select.submit(),
             Some(Content::Menu { menu, .. }) => menu.dismiss(),
@@ -657,6 +1050,7 @@ impl Overlay {
             self.is_drawn = true;
             self.draw_picture(fonts, theme);
         }
+        self.calm_since.get_or_insert_with(Instant::now);
         self.canvas
             .show(self.place.x0.round() as i32, self.place.y0.round() as i32);
     }
@@ -677,6 +1071,10 @@ impl Overlay {
 
         if let Some(Content::Color { picker, .. }) = &mut self.content {
             picker.draw(canvas, fonts, colors, scale);
+        } else if let Some(Content::Question(asked)) = &self.content {
+            asked.draw(canvas, fonts, colors, scale);
+        } else if let Some(Content::Screens(chooser)) = &self.content {
+            chooser.draw(canvas, fonts, colors, scale);
         } else if let Some(Content::Dialog {
             dialog,
             lines,
@@ -684,6 +1082,8 @@ impl Overlay {
             buttons,
         }) = &self.content
         {
+            let prompt = matches!(dialog, SimpleDialog::Prompt(_)).then_some(field);
+            let labels = ["OK", "Cancel"];
             for (index, line) in lines.iter().enumerate() {
                 let y = (DIALOG_PADDING + index as f64 * LINE + 14.0) * scale;
                 // The first says which site this is.
@@ -694,26 +1094,12 @@ impl Overlay {
                 };
                 canvas.text(line, size, (DIALOG_PADDING * scale, y), color);
             }
-            if let SimpleDialog::Prompt(_) = dialog {
-                let bottom = buttons[0].y0 - DIALOG_PADDING / 2.0;
-                let place = Rect::new(
-                    DIALOG_PADDING,
-                    bottom - FIELD,
-                    width - DIALOG_PADDING,
-                    bottom,
-                );
+            if let Some(field) = prompt {
+                let place = prompt_area(buttons[0], width);
                 strip::draw_field(canvas, fonts, field, place, true, scale, colors);
             }
             for (index, place) in buttons.iter().enumerate() {
-                let (label, back, text) = match index {
-                    0 => ("OK", colors.accent, colors.front),
-                    _ => ("Cancel", colors.field, colors.text),
-                };
-                canvas.fill(&rounded(*place, 6.0, scale), back);
-                let line = fonts.line(label, size);
-                let x = place.center().x * scale - f64::from(line.width) / 2.0;
-                let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
-                canvas.text(&line, size, (x, y), text);
+                draw_button(canvas, fonts, colors, labels[index], *place, index == 0, scale);
             }
         } else {
             canvas.clip(whole.inset(-(PADDING - 2.0) * scale));
@@ -757,6 +1143,37 @@ impl Overlay {
     }
 }
 
+/// `is_main` is for the one that most want.
+pub fn draw_button(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    colors: &Colors,
+    label: &str,
+    place: Rect,
+    is_main: bool,
+    scale: f64,
+) {
+    let (back, text) = match is_main {
+        true => (colors.accent, colors.front),
+        false => (colors.field, colors.text),
+    };
+    canvas.fill(&rounded(place, 6.0, scale), back);
+    let size = (strip::TEXT_SIZE * scale) as f32;
+    let line = fonts.line(label, size);
+    let x = place.center().x * scale - f64::from(line.width) / 2.0;
+    let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
+    canvas.text(&line, size, (x, y), text);
+}
+
+/// The number of the text box of a message.
+const PROMPT: usize = 2;
+
+/// Where that is, above the buttons.
+fn prompt_area(button: Rect, width: f64) -> Rect {
+    let bottom = button.y0 - DIALOG_PADDING / 2.0;
+    Rect::new(DIALOG_PADDING, bottom - FIELD, width - DIALOG_PADDING, bottom)
+}
+
 fn is_choice(action: Action) -> bool {
     !matches!(action, Action::None | Action::Separator)
 }
@@ -774,34 +1191,95 @@ fn option_row(option: &SelectElementOption, is_indented: bool) -> Row {
     }
 }
 
-/// Puts each item after the last one about the same thing, and the page after the ways to go.
+/// Puts each item after the last one about the same thing, and the page after the ways to go. The
+/// engine has nothing about videos and sounds, so these come first.
 fn add_saving(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
-    for (what, label) in Saved::all(info) {
+    let mut media = 0;
+    for (action, label) in Saved::all(info) {
         let row = Row {
             label: label.into(),
-            action: Action::Save(what),
+            action,
             is_indented: false,
             sign: None,
         };
-        let neighbours: &[ContextMenuAction] = match what {
-            Saved::Link => &[ContextMenuAction::CopyLink, ContextMenuAction::OpenLinkInNewWebView],
-            Saved::Picture => {
+        let neighbours: &[ContextMenuAction] = match action {
+            Action::Save(Saved::Link) => &[
+                ContextMenuAction::CopyLink,
+                ContextMenuAction::OpenLinkInNewWebView,
+            ],
+            Action::Save(Saved::Picture) | Action::CopyPicture => {
                 &[ContextMenuAction::CopyImageLink, ContextMenuAction::OpenImageInNewView]
             }
-            Saved::Page => &[
+            Action::Save(Saved::Page) => &[
                 ContextMenuAction::GoBack,
                 ContextMenuAction::GoForward,
                 ContextMenuAction::Reload,
             ],
-            Saved::Video | Saved::Sound => &[],
+            _ => &[],
         };
         let is_neighbour = |row: &Row| match row.action {
             Action::Menu(action) => neighbours.contains(&action),
-            Action::Window(_) => what == Saved::Link,
+            Action::Window(_) => action == Action::Save(Saved::Link),
+            Action::Save(Saved::Picture) => action == Action::CopyPicture,
             _ => false,
         };
-        let place = rows.iter().rposition(is_neighbour);
-        rows.insert(place.map_or(rows.len(), |place| place + 1), row);
+        let place = match neighbours {
+            [] => {
+                media += 1;
+                media - 1
+            }
+            _ => (rows.iter().rposition(is_neighbour)).map_or(rows.len(), |place| place + 1),
+        };
+        rows.insert(place, row);
+    }
+    if media > 0 {
+        rows.insert(media, menu_row(&ContextMenuItem::Separator));
+    }
+}
+
+/// The search for the selected text, and how the menu names it.
+fn text_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    let (url, words) = address::search_for_selection(info.selection.as_deref()?)?;
+    let mut shown: String = words.chars().take(LONGEST_SEARCH).collect();
+    if shown.len() < words.len() {
+        shown.truncate(shown.trim_end().len());
+        shown.push('…');
+    }
+    let name = address::search_name();
+    // Not "Search Brave Search".
+    let name = name.strip_suffix(" Search").unwrap_or(&name);
+    Some((url, format!("Search {name} for “{shown}”")))
+}
+
+fn picture_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    let url = address::search_for_picture(info.image_url.as_ref()?)?;
+    Some((url, "Search image with Google Lens".into()))
+}
+
+/// Puts the searches after the ways to copy what they are about.
+fn add_searches(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
+    let searches = [
+        (Action::SearchPicture, picture_search(info)),
+        (Action::SearchText, text_search(info)),
+    ];
+    for (action, search) in searches {
+        let Some((_, label)) = search else {
+            continue;
+        };
+        let is_before = |row: &Row| match action {
+            Action::SearchPicture => row.action == Action::CopyPicture,
+            _ => row.action == Action::Menu(ContextMenuAction::Copy),
+        };
+        let place = rows.iter().rposition(is_before).map_or(0, |place| place + 1);
+        rows.insert(
+            place,
+            Row {
+                label,
+                action,
+                is_indented: false,
+                sign: None,
+            },
+        );
     }
 }
 
@@ -816,6 +1294,8 @@ fn menu_row(item: &ContextMenuItem) -> Row {
             let label = match action {
                 ContextMenuAction::OpenLinkInNewWebView => "Open link in new tab",
                 ContextMenuAction::OpenImageInNewView => "Open image in new tab",
+                ContextMenuAction::CopyLink => "Copy link",
+                ContextMenuAction::CopyImageLink => "Copy image link",
                 _ => label,
             };
             let action = if *enabled {
@@ -928,46 +1408,72 @@ fn dialog_content(
     fonts: &mut Fonts,
     room: Room,
 ) -> (Content, Rect) {
-    let size = (strip::TEXT_SIZE * room.scale) as f32;
-    let width = DIALOG_WIDTH.min((room.width - room.left) / room.scale);
-    let message: String = dialog.message().chars().take(LONGEST_MESSAGE).collect();
-    let text_width = ((width - 2.0 * DIALOG_PADDING) * room.scale) as f32;
-    let mut lines = vec![fonts.line(&format!("{site} says"), size)];
-    lines.extend(
-        wrap(&message, |text| fonts.line(text, size).width <= text_width)
-            .iter()
-            .take(MOST_LINES)
-            .map(|text| fonts.line(text, size)),
-    );
     let mut field = TextField::default();
-    let mut height = DIALOG_PADDING + lines.len() as f64 * LINE + DIALOG_PADDING / 2.0;
+    let mut field_height = None;
     if let SimpleDialog::Prompt(prompt) = &dialog {
         field.set(prompt.current_value());
         field.select_all();
-        height += FIELD + DIALOG_PADDING / 2.0;
+        field_height = Some(FIELD);
     }
     let count = if matches!(dialog, SimpleDialog::Alert(_)) {
         1
     } else {
         2
     };
-    let buttons = (0..count)
-        .map(|index| {
-            let right = width - DIALOG_PADDING - index as f64 * (BUTTON.0 + 8.0);
-            Rect::new(right - BUTTON.0, height, right, height + BUTTON.1)
-        })
-        .collect();
-    height += BUTTON.1 + DIALOG_PADDING;
-
-    let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
-    let place = centered(width, height, room);
+    let title = format!("{site} says");
+    let layout = Layout::new(&title, dialog.message(), field_height, count, fonts, room);
     let content = Content::Dialog {
         dialog,
-        lines,
+        lines: layout.lines,
         field,
-        buttons,
+        buttons: layout.buttons,
     };
-    (content, place)
+    (content, layout.place)
+}
+
+/// Where the parts of a message are.
+struct Layout {
+    lines: Vec<Line>,
+    buttons: Vec<Rect>,
+    place: Rect,
+}
+
+impl Layout {
+    fn new(
+        title: &str,
+        text: &str,
+        field: Option<f64>,
+        count: usize,
+        fonts: &mut Fonts,
+        room: Room,
+    ) -> Self {
+        let size = (strip::TEXT_SIZE * room.scale) as f32;
+        let width = DIALOG_WIDTH.min((room.width - room.left) / room.scale);
+        let text: String = text.chars().take(LONGEST_MESSAGE).collect();
+        let text_width = ((width - 2.0 * DIALOG_PADDING) * room.scale) as f32;
+        let mut lines = vec![fonts.line(title, size)];
+        lines.extend(
+            wrap(&text, |text| fonts.line(text, size).width <= text_width)
+                .iter()
+                .take(MOST_LINES)
+                .map(|text| fonts.line(text, size)),
+        );
+        let mut height = DIALOG_PADDING + lines.len() as f64 * LINE + DIALOG_PADDING / 2.0;
+        height += field.map_or(0.0, |field| field + DIALOG_PADDING / 2.0);
+        let buttons = (0..count)
+            .map(|index| {
+                let right = width - DIALOG_PADDING - index as f64 * (BUTTON.0 + 8.0);
+                Rect::new(right - BUTTON.0, height, right, height + BUTTON.1)
+            })
+            .collect();
+        height += BUTTON.1 + DIALOG_PADDING;
+        let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
+        Self {
+            lines,
+            buttons,
+            place: centered(width, height, room),
+        }
+    }
 }
 
 pub fn centered(width: f64, height: f64, room: Room) -> Rect {
@@ -1024,6 +1530,83 @@ mod tests {
         assert_eq!(wrap("a\n\nb"), ["a", "", "b"]);
         assert_eq!(wrap("abcdefghijklmnop"), ["abcdef", "ghijkl", "mnop"]);
         assert_eq!(wrap(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn searching() {
+        let item = |action| {
+            menu_row(&ContextMenuItem::Item {
+                label: format!("{action:?}"),
+                action,
+                enabled: true,
+            })
+        };
+        let labels = |info: &ContextMenuElementInformation| {
+            let mut rows = vec![item(ContextMenuAction::Copy), item(ContextMenuAction::Paste)];
+            add_saving(&mut rows, info);
+            add_searches(&mut rows, info);
+            rows.into_iter().map(|row| row.label).collect::<Vec<_>>()
+        };
+        let mut info = ContextMenuElementInformation {
+            selection: Some("two\n words".into()),
+            ..Default::default()
+        };
+        let search = "Search Brave for “two words”";
+        assert_eq!(labels(&info), ["Copy", search, "Paste"]);
+        info.selection = Some("a".repeat(99));
+        let search = format!("Search Brave for “{}…”", "a".repeat(LONGEST_SEARCH));
+        assert_eq!(labels(&info)[1], search);
+        info.selection = None;
+        info.image_url = Url::parse("https://example.com/a.png").ok();
+        let rows = labels(&info);
+        let place = rows.iter().position(|label| label == "Copy image").unwrap();
+        assert_eq!(rows[place + 1], "Search image with Google Lens");
+        info.image_url = Url::parse("data:image/png,a").ok();
+        assert!(!labels(&info).iter().any(|label| label.starts_with("Search")));
+    }
+
+    #[test]
+    fn saving_and_copying() {
+        let url = |text: &str| Some(Url::parse(text).unwrap());
+        let labels = |info: &ContextMenuElementInformation| {
+            let item = |action| ContextMenuItem::Item {
+                label: format!("{action:?}"),
+                action,
+                enabled: true,
+            };
+            let mut rows = Vec::new();
+            if info.image_url.is_some() {
+                rows.push(menu_row(&item(ContextMenuAction::OpenImageInNewView)));
+                rows.push(menu_row(&item(ContextMenuAction::CopyImageLink)));
+            }
+            rows.push(menu_row(&item(ContextMenuAction::Reload)));
+            add_saving(&mut rows, info);
+            rows.into_iter().map(|row| row.label).collect::<Vec<_>>()
+        };
+        let image = ContextMenuElementInformation {
+            image_url: url("https://a.test/a.png"),
+            ..Default::default()
+        };
+        let expected = [
+            "Open image in new tab",
+            "Copy image link",
+            "Save image as…",
+            "Copy image",
+            "Reload",
+        ];
+        assert_eq!(labels(&image), expected);
+        let mut video = ContextMenuElementInformation {
+            video_url: url("https://a.test/a.mp4"),
+            ..Default::default()
+        };
+        assert_eq!(labels(&video), ["Save video as…", "Copy video link", "", "Reload"]);
+        video.video_url = url("blob:https://a.test/1");
+        assert_eq!(labels(&video), ["Save video as…", "", "Reload"]);
+        video.flags = ContextMenuElementInformationFlags::Stream;
+        let expected = ["Save video as… (a stream, not a file)", "", "Reload"];
+        assert_eq!(labels(&video), expected);
+        let page = ContextMenuElementInformation::default();
+        assert_eq!(labels(&page), ["Reload", "Save page as…"]);
     }
 
     #[test]

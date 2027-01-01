@@ -139,10 +139,13 @@ impl Element {
 
     pub(crate) fn get_int_attribute(&self, local_name: &LocalName, default: i32) -> i32 {
         self.with_attribute(&ns!(), local_name, |attribute| {
-            if let AttrValue::Int(_, value) = *attribute.value() {
-                value
-            } else {
-                unreachable!("Expected an AttrValue::Int: implement parse_plain_attribute")
+            // Changed for Sanderling: not every element parses every number in advance.
+            match &*attribute.value() {
+                AttrValue::Int(_, value) => *value,
+                other => match AttrValue::from_i32(String::from(&**other), default) {
+                    AttrValue::Int(_, value) => value,
+                    _ => default,
+                },
             }
         })
         .unwrap_or(default)
@@ -169,7 +172,7 @@ impl Element {
         if value {
             self.set_string_attribute(cx, local_name, DOMString::new());
         } else {
-            self.remove_attribute(cx, &ns!(), local_name);
+            self.remove_attribute_no_return(cx, &ns!(), local_name);
         }
     }
 
@@ -224,7 +227,10 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, value.str().to_string().into());
+        // Changed for Sanderling: parsed as when a script calls setAttribute(), as others count on
+        // the kind of value that an attribute has.
+        let value = self.parse_attribute(&ns!(), local_name, value);
+        self.set_attribute(cx, local_name, value);
     }
 
     /// Used for string attribute reflections where absence of the attribute returns `null`,
@@ -253,7 +259,7 @@ impl Element {
                 self.set_string_attribute(cx, local_name, val);
             },
             None => {
-                self.remove_attribute(cx, &ns!(), local_name);
+                self.remove_attribute_no_return(cx, &ns!(), local_name);
             },
         }
     }
@@ -269,7 +275,7 @@ impl Element {
                 self.set_tokenlist_attribute(cx, local_name, string_value);
             },
             None => {
-                self.remove_attribute(cx, &ns!(), local_name);
+                self.remove_attribute_no_return(cx, &ns!(), local_name);
             },
         }
     }
@@ -319,10 +325,13 @@ impl Element {
 
     pub(crate) fn get_uint_attribute(&self, local_name: &LocalName, default: u32) -> u32 {
         self.with_attribute(&ns!(), local_name, |attribute| {
-            if let AttrValue::UInt(_, value) = *attribute.value() {
-                value
-            } else {
-                unreachable!("Expected an AttrValue::Int: implement parse_plain_attribute")
+            // Changed for Sanderling: not every element parses every number in advance.
+            match &*attribute.value() {
+                AttrValue::UInt(_, value) => *value,
+                other => match AttrValue::from_u32(String::from(&**other), default) {
+                    AttrValue::UInt(_, value) => value,
+                    _ => default,
+                },
             }
         })
         .unwrap_or(default)

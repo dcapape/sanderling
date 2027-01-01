@@ -8,9 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD as STANDARD;
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+const RESTLESS: &str = "<!DOCTYPE html><title>Restless</title><body style='margin: 0; background: COLOUR'>
+<img src=/hanging width=9 height=9><p id=time></p>
+<script>const next = () => { time.textContent = performance.now(); requestAnimationFrame(next) }; next()</script>";
 
 const SHOP: &str = r##"<!DOCTYPE html><title>Shop</title>
 <nav><a href="/other">Other page</a></nav>
@@ -82,6 +88,32 @@ const LIAR: &str = r##"<!DOCTYPE html><title>Liar</title>
 <select aria-label="Kind"><option>SAYS option</select>
 <div style="position: relative"><button>Covered</button><div style="position: absolute; inset: 0">SAYS cover</div></div>"##;
 
+/// Takes its time in several ways, each of which ends in a text.
+const SLOW: &str = r##"<!DOCTYPE html><title>Slow</title>
+<style>
+  #late { opacity: 0; transition: opacity 0.6s } #late.shown { opacity: 1 }
+  @keyframes in { from { opacity: 0 } } .in { animation: in 0.5s both }
+</style>
+<nav>NAV</nav>
+<h1>Page NUMBER</h1>
+<label>Search <input id="search"></label><button onclick="found.textContent = 'By button'">Search</button>
+<p id="found"></p>
+<button onclick="late.className = 'shown'">Fade in</button><p id="late">Faded in</p>
+<button onclick="moved.innerHTML = '<p class=in>Moved in</p>'">Move in</button><div id="moved"></div>
+<button onclick="setTimeout(() => said.textContent = 'Said later', 60)">Say</button><p id="said"></p>
+<button onclick="setTimeout(() => said.innerHTML = '<button onclick=\'said.textContent = `Pressed late`\'>Late one</button>', 700)">Build</button>
+<button onclick="fetch('/slow').then((answer) => answer.text()).then((text) => said.textContent = text)">Fetch</button>
+<button onclick="setTimeout(() => location = '/page/2', 40)">Leave</button>
+<a href="/page/3">Next</a><a href="/lost">Lost</a><a href="/other">Twice</a><a href="/other">Twice</a><button>Two</button><button>Two</button>
+<iframe src="/frame" width="400" height="200"></iframe>
+<script>
+  let timer;
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => { await fetch("/other"); found.textContent = `Found ${search.value}`; }, 250);
+  };
+</script>"##;
+
 struct Site {
     address: String,
     asked: Arc<Mutex<Vec<String>>>,
@@ -125,6 +157,34 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<String>>, foreign: Option<&st
         "/slow" => {
             thread::sleep(Duration::from_millis(700));
             ("200 OK", "More birds came".into())
+        }
+        // Its picture never comes, and it never stops moving.
+        path if path.starts_with("/restless/") => {
+            ("200 OK", RESTLESS.replace("COLOUR", &path["/restless/".len()..]))
+        }
+        "/moving" => (
+            "200 OK",
+            "<!DOCTYPE html><title>Moving</title><p id=p>0</p><script>\
+             const move = () => { p.textContent++; requestAnimationFrame(move); };\
+             move(); setTimeout(() => fetch('/other'), 300)</script>"
+                .into(),
+        ),
+        // Hardly gets to answer.
+        "/busy" => (
+            "200 OK",
+            "<!DOCTYPE html><title>Busy</title><p id=p>0</p><script>\
+             const move = () => { const end = performance.now() + 250; while (performance.now() < end);\
+             p.textContent++; requestAnimationFrame(move); };\
+             requestAnimationFrame(move)</script>"
+                .into(),
+        ),
+        "/hanging" => {
+            thread::sleep(TIMEOUT);
+            ("200 OK", String::new())
+        }
+        path if path.starts_with("/page/") => {
+            let menu: String = (0..30).map(|entry| format!("<li><a href='/menu/{entry}'>Menu entry {entry}</a></li>")).collect();
+            ("200 OK", SLOW.replace("NAV", &menu).replace("NUMBER", &path[6..]))
         }
         "/long" => {
             let lines: String = (0..2000).map(|line| format!("<p>Line {line} of a long page</p>")).collect();
@@ -255,6 +315,50 @@ fn javascript_property_and_call_feedback() {
     let script = include_str!("j8-fast-paths.js");
     let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
     has(&answer, &["[98800,4701,2000,12000]"]);
+    let names = include_str!("j8-numeric-names.js");
+    let answer = agent.call("evaluate", json!({ "script": names })).unwrap();
+    has(&answer, &["numeric names ok"]);
+}
+
+#[test]
+fn small_loop_calls_follow_changed_targets() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-loop-helpers.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["helpers ok"]);
+}
+
+#[test]
+fn native_calls_follow_receiver_and_realm_changes() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-native-calls.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["native calls ok"]);
+}
+
+#[test]
+fn hot_callers_follow_target_changes_and_unwind() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-weighted-calls.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["frames ok"]);
+}
+
+#[test]
+fn geometry_reads_follow_ancestor_mutations() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let fixture = include_str!("geometry-mutations.js");
+    let script = format!("JSON.parse({fixture}).rows.length === 59 ? 'geometry mutations ok' : 'missing rows'");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["geometry mutations ok"]);
 }
 
 #[test]
@@ -310,6 +414,105 @@ fn deep_answers_do_not_end_the_browser() {
     assert!(nested(3000).is_err());
     assert!(nested(100_000).is_err());
     assert!(nested(1).is_ok());
+}
+
+#[test]
+fn an_agent_takes_several_steps() {
+    let site = serve(None);
+    let url = |path: &str| format!("{}{path}", site.address);
+    let mut agent = Agent::start();
+    let page = agent.call("open", json!({ "url": url("/page/1") })).unwrap();
+    has(&page, &["# Page 1", "Menu entry 29"]);
+
+    // What a page does on its own is waited for, and what fades in is there.
+    for (name, text) in [
+        ("Fade in", "Faded in"), ("Move in", "Moved in"), ("Say", "Said later"), ("Fetch", "More birds came"),
+        ("In the frame", "Clicked in the frame true"),
+    ] {
+        has(&agent.call("click", json!({ "element": name })).unwrap(), &[text]);
+    }
+    // The field and not the button, and the other way round. The page searches after a pause.
+    let search = agent.call("fill", json!({ "fields": [{ "element": "search", "value": "gulls" }] })).unwrap();
+    has(&search, &["Found gulls"]);
+    has(&agent.call("click", json!({ "element": "Search" })).unwrap(), &["By button"]);
+
+    // Another page, with the same menus.
+    let left = agent.call("click", json!({ "element": "Leave" })).unwrap();
+    has(&left, &["another page", "# Page 2", "menus around it are the same"]);
+    assert!(!left.contains("Menu entry"), "{left}");
+    has(&agent.call("read", json!({})).unwrap(), &["# Page 2", "Menu entry 29"]);
+
+    let done = agent.call("steps", json!({ "steps": [
+        { "do": "click", "element": "Next" },
+        { "do": "fill", "element": "Search", "value": "terns" },
+        { "do": "click", "element": "Build" },
+        // This one is not there yet.
+        { "do": "click", "element": "Late one" },
+        { "do": "read", "find": "Found" },
+        { "do": "click", "element": "Fade in" },
+    ] })).unwrap();
+    has(&done, &["All 6 steps", "1 lines have that text", "Found terns", "# Page 3", "Pressed late", "Faded in"]);
+    assert!(!done.contains("Page 2"), "{done}");
+
+    // It ends where something is not as expected.
+    let failed = agent.call("steps", json!({ "steps": [
+        { "do": "click", "element": "Move in" },
+        { "do": "click", "element": "No such thing" },
+        { "do": "click", "element": "Say" },
+    ] })).unwrap_err();
+    has(&failed, &["Step 2 of 3 (`click`) failed", "No such thing", "Moved in"]);
+    assert!(!failed.contains("Said later"), "{failed}");
+    let lost = agent.call("steps", json!({ "steps": [
+        { "do": "click", "element": "Lost" },
+        { "do": "press", "key": "Enter" },
+    ] })).unwrap_err();
+    has(&lost, &["Step 1 of 2", "404", "Nothing here"]);
+    // Nothing is done if one of them is not understood.
+    let asked = site.asked.lock().unwrap().len();
+    let wrong = agent.call("steps", json!({ "steps": [{ "do": "open", "url": url("/shop") }, { "do": "buy" }] }));
+    has(&wrong.unwrap_err(), &["Step 2"]);
+    assert_eq!(site.asked.lock().unwrap().len(), asked);
+
+    agent.call("open", json!({ "url": url("/page/4") })).unwrap();
+    let several = agent.call("click", json!({ "element": "Two" })).unwrap_err();
+    has(&several, &["More than one", "[button Two]("]);
+    // Two links to the same place are as good as one.
+    has(&agent.call("click", json!({ "element": "Twice" })).unwrap(), &["The other page"]);
+}
+
+#[test]
+fn pictures_show_the_page_that_is_open() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    for (colour, is_red) in [("red", true), ("blue", false), ("red", true), ("blue", false)] {
+        agent.call("open", json!({ "url": format!("{}/restless/{colour}", site.address) })).unwrap();
+        let started = Instant::now();
+        let answer = agent.ask("tools/call", json!({ "name": "screenshot", "arguments": {} }));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let data = answer["result"]["content"][0]["data"].as_str().unwrap_or_else(|| panic!("{answer}"));
+        let picture = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap().to_rgb8();
+        let [red, green, blue] = picture.get_pixel(picture.width() - 20, picture.height() - 20).0;
+        assert!(green < 60 && (red > 200) == is_red && (blue > 200) != is_red, "{colour}: {red} {green} {blue}");
+    }
+}
+
+/// It is waited for once, even if it asks for something in that time.
+#[test]
+fn a_page_that_never_rests_opens_soon() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    // The first page also waits for the browser. The best of the others counts, as this computer may
+    // have other things to do.
+    for path in ["moving", "busy"] {
+        let times = (0..4).map(|_| {
+            let started = Instant::now();
+            agent.call("open", json!({ "url": format!("{}/{path}", site.address) })).unwrap();
+            started.elapsed()
+        });
+        let times: Vec<_> = times.collect();
+        println!("{path}: {times:?}");
+        assert!(times.iter().min().unwrap() < &Duration::from_millis(2900), "{path}: {times:?}");
+    }
 }
 
 #[test]

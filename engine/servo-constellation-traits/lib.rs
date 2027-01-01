@@ -10,6 +10,9 @@
 
 mod from_script_message;
 mod structured_data;
+pub mod navigation_entries;
+pub mod service_workers;
+pub mod web_locks;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -28,7 +31,7 @@ pub use from_script_message::*;
 use keyboard_types::Modifiers;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::PinchZoomInfos;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollPosition};
 use profile_traits::mem::MemoryReportResult;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,8 @@ pub enum EmbedderToConstellationMessage {
     ChangeViewportDetails(WebViewId, ViewportDetails, WindowSizeType),
     /// Inform the constellation of a theme change.
     ThemeChange(WebViewId, Theme),
+    /// Sanderling: this page has to say again what it looks like, as the painter has lost it.
+    PaintAgain(WebViewId),
     /// Requests that the constellation instruct script/layout to try to layout again and tick
     /// animations.
     TickAnimation(Vec<WebViewId>),
@@ -124,6 +129,8 @@ pub enum EmbedderToConstellationMessage {
     SendImageKeysForPipeline(PipelineId, Vec<ImageKey>),
     /// A set of preferences were updated with the given new values.
     PreferencesUpdated(Vec<(&'static str, PrefValue)>),
+    /// Added for Sanderling: the user has chosen whether Global Privacy Control is sent.
+    PrivacyControlTurned,
     /// Request preparation for a screenshot of the given WebView. The Constellation will
     /// send a message to the Embedder when the screenshot is ready to be taken.
     RequestScreenshotReadiness(WebViewId),
@@ -166,6 +173,8 @@ pub enum PaintMetricEvent {
     /// the records these IDs refer to; all paint contributes is the frame's paint time.
     /// <https://wicg.github.io/container-timing/>
     ContainerTiming(CrossProcessInstant, Vec<ContainerTimingID>),
+    /// Added for Sanderling: the old pictures of a view transition are painted.
+    OldTransitionPictures,
 }
 
 impl fmt::Debug for EmbedderToConstellationMessage {
@@ -290,5 +299,5 @@ pub struct ScrollStateUpdate {
     pub scrolled_node: ExternalScrollId,
     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
     /// because scroll events can cause other nodes to scroll due to sticky positioning.
-    pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+    pub offsets: FxHashMap<ExternalScrollId, ScrollPosition>,
 }

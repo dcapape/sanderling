@@ -58,6 +58,38 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    /// For a process with the decoders of the system. It finds them in the registry, and uses the
+    /// graphics card, which is reached through the same part of the kernel that draws windows. This
+    /// is what Windows gives to a video player from its store, without any capability: no network,
+    /// none of the user's files.
+    pub fn for_decoders() -> Self {
+        Self {
+            confined: true,
+            less_privileged: false,
+            no_window_system: false,
+        }
+    }
+}
+
+impl Policy {
+    /// For the process with WebGL. It finds the driver of the graphics card in the registry, and
+    /// talks to it through the part of the kernel that also draws windows.
+    pub fn for_graphics() -> Self {
+        Self::for_decoders()
+    }
+
+    /// For the process that reads what servers send. It finds out from the registry how to use a
+    /// socket that it is given. Without any capability, it cannot connect one to anything.
+    pub fn for_network() -> Self {
+        Self {
+            confined: true,
+            less_privileged: false,
+            no_window_system: true,
+        }
+    }
+}
+
 // From winbase.h. All of them are ALWAYS_ON.
 const DEP: u64 = 1;
 const HEAP_TERMINATE: u64 = 1 << 12;
@@ -316,16 +348,24 @@ windows_link::link!("ntdll.dll" "system" fn NtCreateLowBoxToken(
 ) -> i32);
 windows_link::link!("ntdll.dll" "system" fn RtlNtStatusToDosError(status: i32) -> u32);
 
-/// Whether the system has app containers at all. Every Windows that Sanderling runs on does, and
-/// mi-os does not yet.
-pub fn has_containers() -> bool {
+/// Whether this is mi-os, whose kernel32.dll has a function that says so and Windows has not.
+pub fn is_mi_os() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
-    // SAFETY: both names end in a zero, and ntdll.dll is part of every process.
+    // SAFETY: both names end in a zero, and kernel32.dll is part of every process.
     unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        GetProcAddress(ntdll, c"NtCreateLowBoxToken".as_ptr().cast()).is_some()
+        let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        GetProcAddress(kernel32, c"MiosVersion".as_ptr().cast()).is_some()
     }
+}
+
+/// Whether the system can make the token of a confined process. Every Windows that Sanderling runs
+/// on can. mi-os got app containers before the rest of what this needs, so having the function is
+/// not enough.
+pub fn works() -> bool {
+    Identity::random()
+        .and_then(|container| token_for(&container))
+        .is_ok()
 }
 
 /// The browser's own token, for a process in this container and without privileges.
@@ -559,5 +599,14 @@ pub(crate) fn check(ok: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_can_confine() {
+        assert!(!super::is_mi_os());
+        assert!(super::works());
     }
 }

@@ -91,7 +91,7 @@ impl WebGLThreads {
     /// Sends an exit message to close the WebGLThreads and release all WebGLContexts.
     pub fn exit(&self) {
         MAY_EXIT.store(true, Ordering::Release);
-        if self.0.send(WebGLMsg::Exit).is_err() {
+        if self.0.send(WebGLMsg::Exit).is_err() && !servo_base::generic_channel::is_ending() {
             warn!("Could not exit WebGLThread.");
         }
     }
@@ -363,6 +363,14 @@ impl WebGLMsgSender {
         self.flush();
         self.sender
             .send(WebGLMsg::ResizeContext(self.ctx_id, size, sender))
+    }
+
+    /// Sanderling: hands what was drawn to the painter. It goes the way of the commands, as they may
+    /// not be drawn where contexts are made.
+    pub fn send_swap(&self, canvas_epoch: Epoch) -> WebGLSendResult {
+        self.flush();
+        self.sender
+            .send(WebGLMsg::SwapBuffers(vec![self.ctx_id], Some(canvas_epoch), 0))
     }
 
     #[inline]
@@ -2029,7 +2037,8 @@ impl TexDataType {
             TexDataType::UnsignedInt248 => 4,
             TexDataType::Float => 4,
             TexDataType::HalfFloat => 2,
-            TexDataType::Float32UnsignedInt248Rev => 4,
+            // Depth, 24 bits that are not used, and stencil.
+            TexDataType::Float32UnsignedInt248Rev => 8,
         }
     }
 

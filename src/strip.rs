@@ -10,6 +10,7 @@ use vello_cpu::kurbo::{BezPath, Point, Rect, RoundedRect, Vec2};
 use winit::window::Theme;
 
 use crate::canvas::{Canvas, Color};
+use crate::capture_sign::{self, CaptureSign, dot_color};
 use crate::frame::FrameView;
 use crate::tab_color::{self, TabColor};
 use crate::text::{Fonts, Line};
@@ -81,8 +82,8 @@ const LIGHT: Colors = Colors {
     field: Color::from_rgb8(0xea, 0xec, 0xf0),
     hover: Color::from_rgba8(0, 0, 0, 0x14),
     text: Color::from_rgb8(0x1d, 0x1f, 0x25),
-    faint: Color::from_rgb8(0x6b, 0x70, 0x7b),
-    accent: Color::from_rgb8(0xd9, 0x48, 0x1c),
+    faint: Color::from_rgb8(0x5a, 0x5f, 0x69),
+    accent: Color::from_rgb8(0xc0, 0x3c, 0x13),
     selection: Color::from_rgb8(0xf8, 0xc9, 0xb5),
     tabs: &tab_color::LIGHT,
 };
@@ -130,7 +131,7 @@ impl Colors {
 }
 
 /// Something on the strip that can be clicked.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Tab(usize),
     CloseTab(usize),
@@ -156,6 +157,10 @@ pub enum Target {
     OtherBookmarks,
     /// The rest of the bar.
     BookmarksBar,
+    /// The sign that a page uses a camera, a microphone or a screen.
+    Capture,
+    /// The button on it.
+    StopCapture,
     /// Folds the list of tabs at the side.
     SideToggle,
     /// The edge of that list, for making it wider.
@@ -168,11 +173,20 @@ pub enum Target {
     CloseWindow,
 }
 
+/// What tabs have in common that an extension has put together.
+#[derive(Clone, PartialEq)]
+pub struct TabGroup {
+    pub title: String,
+    /// None for grey.
+    pub color: Option<TabColor>,
+}
+
 #[derive(Clone)]
 pub struct TabView {
     pub title: String,
     pub icon: Option<Arc<Pixmap>>,
     pub color: Option<TabColor>,
+    pub group: Option<TabGroup>,
     pub is_loading: bool,
     /// Whether the button for loading it again stops that instead.
     pub can_stop: bool,
@@ -181,6 +195,10 @@ pub struct TabView {
     pub is_pinned: bool,
     /// Whether something has happened there that the user has not seen.
     pub has_news: bool,
+    /// Whether it uses a camera, a microphone or a screen.
+    pub is_capturing: bool,
+    /// Whether an extension has its sound or picture.
+    pub is_captured: bool,
 }
 
 impl PartialEq for TabView {
@@ -192,10 +210,13 @@ impl PartialEq for TabView {
         };
         is_same_icon
             && self.color == other.color
+            && self.group == other.group
             && self.is_loading == other.is_loading
             && self.title == other.title
             && self.is_pinned == other.is_pinned
+            && self.is_captured == other.is_captured
             && self.has_news == other.has_news
+            && self.is_capturing == other.is_capturing
     }
 }
 
@@ -233,7 +254,7 @@ pub enum UpdateView {
 
 impl UpdateView {
     /// The label, and how wide the button is.
-    fn label(self) -> (&'static str, f64) {
+    pub fn label(self) -> (&'static str, f64) {
         match self {
             Self::Ready => ("Update", 64.0),
             Self::Urgent => ("Security update", 116.0),
@@ -260,6 +281,8 @@ pub struct View<'a> {
     /// Whether the tabs are here, and not at the side.
     pub has_tabs: bool,
     pub active: usize,
+    /// The tab that has to show: the one that the keys go to, or the active one.
+    pub in_sight: usize,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub address: &'a TextField,
@@ -272,6 +295,7 @@ pub struct View<'a> {
     pub extensions: &'a [ButtonView],
     /// None if the bar does not show.
     pub bookmarks: Option<&'a BookmarksView>,
+    pub capture: Option<&'a CaptureSign>,
     /// Whether the page is a bookmark. None if it cannot be one.
     pub is_bookmarked: Option<bool>,
     /// Where a bookmark goes if the mouse lets go of it now.
@@ -309,6 +333,12 @@ impl BookmarkView {
     }
 }
 
+impl BookmarkView {
+    pub fn name(&self) -> &str {
+        &self.name.text
+    }
+}
+
 #[derive(Default)]
 pub struct BookmarksView {
     /// Those that can fit on the widest window.
@@ -341,6 +371,8 @@ struct Parts<'a> {
     extensions: usize,
     has_star: bool,
     bookmarks: Option<&'a BookmarksView>,
+    /// How wide the button is that stops cameras and such.
+    capture: Option<f64>,
 }
 
 /// Where everything is.
@@ -369,6 +401,8 @@ struct Layout {
     bookmarks: Vec<Rect>,
     more: Option<Rect>,
     other: Option<Rect>,
+    /// The sign about cameras and such, and the button on it.
+    capture: Option<(Rect, Rect)>,
 }
 
 impl Layout {
@@ -491,8 +525,14 @@ impl Layout {
             }
             more = has_more.then(|| bookmark(left, MORE));
         }
+        let capture = parts.capture.map(|button| {
+            let top = height + if parts.bookmarks.is_some() { BOOKMARKS_HEIGHT } else { 0.0 };
+            let bar = Rect::new(0.0, top, width, top + capture_sign::HEIGHT);
+            (bar, CaptureSign::stop_area(bar, button))
+        });
         Self {
             bottom: height,
+            capture,
             window_buttons,
             new_tab: has_tabs.then(|| button(after_tabs, TABS_HEIGHT / 2.0)),
             tabs,
@@ -563,8 +603,39 @@ impl Layout {
         )
         // Last, because the others are on it.
         .chain(one(self.bar, Target::BookmarksBar))
+        .chain(one(self.capture.map(|(_, stop)| stop), Target::StopCapture))
+        .chain(one(self.capture.map(|(sign, _)| sign), Target::Capture))
         .find(|(place, _)| place.contains(point))
         .map(|(_, target)| target)
+    }
+
+    fn area(&self, target: Target) -> Option<Rect> {
+        let tab = |index| self.tabs.iter().find(|(tab, _)| *tab == index).map(|(_, place)| *place);
+        match target {
+            Target::Tab(index) => tab(index),
+            Target::CloseTab(index) => tab(index).and_then(close_button),
+            Target::NewTab => self.new_tab,
+            Target::Back => Some(self.back),
+            Target::Forward => Some(self.forward),
+            Target::Reload => Some(self.reload),
+            Target::Address => Some(self.address),
+            Target::Shield => Some(self.shield),
+            Target::Update => self.update,
+            Target::Downloads => self.downloads,
+            Target::Extension(index) => self.extensions.get(index).copied(),
+            Target::Menu => Some(self.menu),
+            Target::Capture => self.capture.map(|(sign, _)| sign),
+            Target::StopCapture => self.capture.map(|(_, stop)| stop),
+            Target::Star => self.star,
+            Target::Bookmark(index) => self.bookmarks.get(index).copied(),
+            Target::MoreBookmarks => self.more,
+            Target::OtherBookmarks => self.other,
+            Target::BookmarksBar => self.bar,
+            Target::Minimize => self.window_buttons.map(|[place, _, _]| place),
+            Target::Maximize => self.window_buttons.map(|[_, place, _]| place),
+            Target::CloseWindow => self.window_buttons.map(|[_, _, place]| place),
+            Target::SideToggle | Target::SideEdge | Target::Side => None,
+        }
     }
 
     fn text_area(&self) -> Rect {
@@ -658,6 +729,7 @@ impl Strip {
         let canvas = &mut self.canvas;
         let side = |length: f64| (length * scale).round() as u32;
         let bottom = layout.bar.map_or(layout.bottom, |bar| bar.y1);
+        let bottom = layout.capture.map_or(bottom, |(sign, _)| sign.y1);
         canvas.begin(side(view.width), side(bottom));
         let whole = Rect::new(0.0, 0.0, view.width, bottom);
         canvas.fill(&scaled(whole, scale), colors.behind_tabs(view.frame.is_clear));
@@ -808,6 +880,11 @@ impl Strip {
             draw_bookmarks(canvas, fonts, view, bookmarks, colors, &layout);
         }
 
+        if let (Some((bar, _)), Some(sign)) = (layout.capture, view.capture) {
+            let is_hovered = view.hovered == Some(Target::StopCapture);
+            sign.draw(canvas, view.theme, bar, is_hovered, scale);
+        }
+
         // At the lower edge: how far the page has come.
         let progress = view.tabs.get(view.active).map_or(0.0, |tab| tab.progress);
         if progress > 0.0 {
@@ -829,9 +906,9 @@ impl Strip {
         canvas.fill(&rounded(layout.address, 15.0, scale), colors.field);
         if view.is_address_focused {
             let border =
-                RoundedRect::from_rect(scaled(layout.address.inset(-0.75), scale), 14.0 * scale);
+                RoundedRect::from_rect(scaled(layout.address.inset(-1.0), scale), 14.0 * scale);
             let path = vello_cpu::kurbo::Shape::to_path(&border, 0.1);
-            canvas.stroke(&path, 1.5 * scale, colors.accent);
+            canvas.stroke(&path, 2.0 * scale, colors.accent);
         }
 
         if let (Some(place), Some(is_bookmarked)) = (layout.star, view.is_bookmarked) {
@@ -915,12 +992,13 @@ impl View<'_> {
             frame: self.frame,
             tabs: self.has_tabs.then_some(self.tabs.len()),
             pinned: self.tabs.iter().take_while(|tab| tab.is_pinned).count(),
-            active: self.active,
+            active: self.in_sight,
             update: self.update,
             has_downloads: self.downloads.is_some(),
             extensions: self.extensions.len(),
             has_star: self.is_bookmarked.is_some(),
             bookmarks: self.bookmarks,
+            capture: self.capture.map(|sign| sign.button),
         })
     }
 
@@ -931,6 +1009,39 @@ impl View<'_> {
     /// Where the button for the largest size is, if it is ours.
     pub fn maximize_area(&self) -> Option<Rect> {
         self.layout().window_buttons.map(|[_, place, _]| place)
+    }
+
+    /// Where something is, if it shows.
+    pub fn area(&self, target: Target) -> Option<Rect> {
+        self.layout().area(target)
+    }
+
+    /// The buttons of the bar with the address, from the left, without those that do nothing now.
+    pub fn toolbar(&self) -> Vec<Target> {
+        let layout = self.layout();
+        let mut targets = vec![Target::Reload, Target::Address];
+        let others = [
+            (self.can_go_forward, Target::Forward),
+            (self.can_go_back, Target::Back),
+        ];
+        for (_, target) in others.into_iter().filter(|(is_usable, _)| *is_usable) {
+            targets.insert(0, target);
+        }
+        let shown = |target| layout.area(target).map(|_| target);
+        targets.extend([Target::Star, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
+        targets.extend((0..self.extensions.len()).map(Target::Extension));
+        targets.push(Target::Menu);
+        targets.extend([Target::Capture, Target::StopCapture].into_iter().filter_map(shown));
+        targets
+    }
+
+    /// What can be chosen on the bar with the bookmarks, from the left.
+    pub fn bookmark_targets(&self) -> Vec<Target> {
+        let layout = self.layout();
+        let mut targets: Vec<_> = (0..layout.bookmarks.len()).map(Target::Bookmark).collect();
+        targets.extend(layout.more.map(|_| Target::MoreBookmarks));
+        targets.extend(layout.other.map(|_| Target::OtherBookmarks));
+        targets
     }
 
     /// The place in the row of tabs that is at `x`, or the closest one that shows.
@@ -1050,6 +1161,12 @@ pub fn draw_tab(
 ) {
     let is_active = look.is_active;
     let is_colored = tab.color.is_some();
+    if let Some(group) = &tab.group {
+        // Not at the edges, where the tab is round.
+        let line = Rect::new(place.x0 + 8.0, place.y1 - 3.0, place.x1 - 8.0, place.y1 - 1.0);
+        let color = group.color.map_or(colors.faint, |color| color.of(colors.tabs));
+        canvas.fill(&rounded(line, 1.0, scale), color);
+    }
     let middle = place.center().y;
     // In the middle if there is only room for the icon.
     let icon_left = match (place.width() - ICON) / 2.0 {
@@ -1085,6 +1202,23 @@ pub fn draw_tab(
         let dot = Point::new(icon.center().x, icon.y1 + 4.0);
         let dot = Rect::from_center_size(dot, (4.0, 4.0));
         canvas.fill(&rounded(dot, 2.0, scale), colors.accent);
+    }
+
+    if tab.is_capturing || tab.is_captured {
+        // Next to the title if there is no icon.
+        let has_icon = text_left > icon.x1;
+        let center = match has_icon {
+            true => Point::new(icon.x1 - 1.0, icon.y0 + 1.0),
+            false => Point::new(place.x0 + 15.0, middle),
+        };
+        let dot = |size| rounded(Rect::from_center_size(center, (size, size)), size / 2.0, scale);
+        if has_icon {
+            // For telling it apart from any icon.
+            canvas.fill(&dot(12.0), colors.front);
+        } else {
+            text_left = place.x0 + 25.0;
+        }
+        canvas.fill(&dot(8.0), dot_color(colors.text));
     }
 
     let close = close_button(place).filter(|_| !tab.is_pinned && (is_active || look.is_hovered));
@@ -1568,10 +1702,10 @@ pub fn rounded(place: Rect, radius: f64, scale: f64) -> RoundedRect {
 mod tests {
     use super::*;
 
-    /// The names of tabs with colours, by the measure of the Web Content Accessibility Guidelines.
-    #[test]
-    fn colored_tabs_can_be_read() {
-        fn light(color: Color) -> f32 {
+    /// How well a colour stands out from another, by the measure of the Web Content Accessibility
+    /// Guidelines.
+    fn contrast(one: Color, other: Color) -> f32 {
+        let light = |color: Color| {
             let [red, green, blue, _] = color.components.map(|part| {
                 if part <= 0.04045 {
                     part / 12.92
@@ -1579,9 +1713,58 @@ mod tests {
                     ((part + 0.055) / 1.055).powf(2.4)
                 }
             });
-            0.2126 * red + 0.7152 * green + 0.0722 * blue
+            0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05
+        };
+        let (one, other) = (light(one), light(other));
+        one.max(other) / one.min(other)
+    }
+
+    const ALL: [(&str, &Colors); 3] = [("light", &LIGHT), ("dark", &DARK), ("private", &PRIVATE)];
+
+    #[test]
+    fn texts_can_be_read() {
+        for (name, colors) in ALL {
+            // What is under the mouse gets a little lighter or darker.
+            let hovered = |back| Color {
+                components: [0, 1, 2, 3].map(|part| match part {
+                    3 => 1.0,
+                    part => mix(back, colors.hover, colors.hover.components[3]).components[part],
+                }),
+                ..back
+            };
+            for (what, text, back) in [
+                ("text on the frame", colors.text, colors.back),
+                ("text", colors.text, colors.front),
+                ("text in a field", colors.text, colors.field),
+                ("text under the mouse", colors.text, hovered(colors.front)),
+                ("chosen text", colors.text, colors.selection),
+                ("faint text on the frame", colors.faint, colors.back),
+                ("faint text", colors.faint, colors.front),
+                ("faint text in a field", colors.faint, colors.field),
+                ("faint text on a card under the mouse", colors.faint, hovered(colors.field)),
+                ("a sign or a word that stands out", colors.accent, colors.front),
+                ("the same in a field", colors.accent, colors.field),
+                ("the main button", colors.front, colors.accent),
+            ] {
+                let contrast = contrast(text, back);
+                assert!(contrast >= 4.5, "{name}, {what}: {contrast}");
+            }
         }
-        for colors in [&LIGHT, &DARK, &PRIVATE] {
+    }
+
+    #[test]
+    fn focus_ring_can_be_seen() {
+        for (name, colors) in ALL {
+            for back in [colors.back, colors.front, colors.field] {
+                let contrast = contrast(colors.accent, back);
+                assert!(contrast >= 3.0, "{name}: {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn colored_tabs_can_be_read() {
+        for (_, colors) in ALL {
             let mut color = None;
             while let Some(next) = TabColor::after(color) {
                 color = Some(next);
@@ -1594,8 +1777,7 @@ mod tests {
                     };
                     let back = look.back(color, colors).unwrap();
                     let back = mix(colors.back, back, back.components[3]);
-                    let (one, other) = (light(colors.text) + 0.05, light(back) + 0.05);
-                    let contrast = one.max(other) / one.min(other);
+                    let contrast = contrast(colors.text, back);
                     assert!(contrast >= 4.5, "{next:?}: {contrast}");
                 }
             }
@@ -1632,6 +1814,26 @@ mod tests {
                 }
             }
             assert_eq!(layout.tabs.len(), 5);
+            // The keyboard finds everything where the mouse does.
+            for target in [
+                Target::Tab(1),
+                Target::NewTab,
+                Target::Back,
+                Target::Forward,
+                Target::Reload,
+                Target::Address,
+                Target::Shield,
+                Target::Downloads,
+                Target::Extension(1),
+                Target::Menu,
+                Target::Star,
+                Target::Bookmark(1),
+                Target::MoreBookmarks,
+                Target::OtherBookmarks,
+            ] {
+                assert_eq!(at(layout.area(target).unwrap()), target);
+            }
+            assert_eq!(layout.area(Target::Tab(5)), None);
             assert_eq!(at(layout.new_tab.unwrap()), Target::NewTab);
             assert_eq!(at(layout.back), Target::Back);
             assert_eq!(at(layout.forward), Target::Forward);

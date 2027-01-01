@@ -29,6 +29,7 @@ mod buffer;
 mod builtin;
 mod class;
 mod clone;
+pub(crate) mod debug;
 mod error;
 mod eval;
 mod function;
@@ -41,16 +42,18 @@ mod property;
 mod proxy;
 mod realm;
 mod runtime;
+pub mod sampling;
 mod stack;
 mod scripts;
 mod stencil;
-mod string;
+pub(crate) mod string;
 
 pub(crate) use across::*;
 pub(crate) use buffer::*;
 pub(crate) use builtin::*;
 pub(crate) use class::*;
 pub(crate) use clone::*;
+pub use clone::SharedObjects;
 pub(crate) use error::*;
 pub(crate) use eval::*;
 pub(crate) use function::*;
@@ -108,6 +111,8 @@ pub(crate) struct Cx {
     pub collect_after_script: Cell<bool>,
     pub warning_reporter: Cell<root::JS::WarningReporter>,
     pub destroy_principals: Cell<root::JSDestroyPrincipalsOp>,
+    /// For a runtime with a debugger; null for others.
+    hook: *const debug::Hook,
 }
 
 /// The arguments of a native call (SpiderMonkey's `vp` array).

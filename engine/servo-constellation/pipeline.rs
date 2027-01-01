@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+use embedder_traits::frame_features::FrameFeature;
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
@@ -16,10 +17,11 @@ use script_traits::{
 };
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
-use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory, TargetSnapshotParams};
+use servo_constellation_traits::{LoadData, TargetSnapshotParams};
 use servo_url::ServoUrl;
 
 use crate::Constellation;
+use crate::constellation::BrowsingContextGroupRef;
 use crate::event_loop::EventLoop;
 
 /// A `Pipeline` is the constellation's view of a `Window`. Each pipeline has an event loop
@@ -38,6 +40,9 @@ pub struct Pipeline {
 
     /// The event loop handling this pipeline.
     pub event_loop: Rc<EventLoop>,
+
+    /// Sanderling: the group of the windows that its scripts may know of.
+    pub(crate) group: BrowsingContextGroupRef,
 
     /// A channel to `Paint`.
     pub paint_proxy: PaintProxy,
@@ -96,6 +101,10 @@ pub struct Pipeline {
 
     /// Added for Sanderling: whether the user has typed or chosen something in it.
     pub(crate) is_edited: bool,
+
+    /// Added for Sanderling: whether the user has pressed a key or button in it or in one of its
+    /// frames. Its process says so too, but one that has been taken over could lie.
+    pub(crate) was_used: bool,
 }
 
 impl Pipeline {
@@ -105,16 +114,28 @@ impl Pipeline {
         FramePlace::of_page(&self.load_data.page_origin(), self.load_data.parent_place.as_ref())
     }
 
+    /// Added for Sanderling: whether the pages around its page let it use this. What the header of its
+    /// own page says about that, only its process knows.
+    pub(crate) fn may_use(&self, feature: FrameFeature) -> bool {
+        self.load_data.frame_features.as_ref().is_none_or(|features| {
+            // The second one is after redirects within the site.
+            features.allow(feature, &self.load_data.page_origin()) ||
+                features.allow(feature, &self.url.origin())
+        })
+    }
+
     /// Possibly starts a script thread, in a new process if requested.
-    pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
+    pub(crate) fn spawn<STF: ScriptThreadFactory>(
         new_pipeline_info: NewPipelineInfo,
         event_loop: Rc<EventLoop>,
-        constellation: &Constellation<STF, SWF>,
+        group: BrowsingContextGroupRef,
+        constellation: &Constellation<STF>,
         webview_hidden: bool,
     ) -> Result<Self, SendError> {
         event_loop.add_webview(new_pipeline_info.webview_state.id);
         event_loop.add_page(
             new_pipeline_info.new_pipeline_id,
+            new_pipeline_info.webview_state.id,
             &new_pipeline_info.load_data,
         );
         let target_snapshot_params = new_pipeline_info.target_snapshot_params;
@@ -132,6 +153,7 @@ impl Pipeline {
             new_pipeline_info.webview_state.id,
             new_pipeline_info.opener,
             event_loop,
+            group,
             constellation.paint_proxy.clone(),
             webview_hidden,
             new_pipeline_info.load_data,
@@ -143,23 +165,26 @@ impl Pipeline {
 
     /// Creates a new `Pipeline`, after it has been spawned in its [`EventLoop`].
     #[expect(clippy::too_many_arguments)]
-    pub fn new_already_spawned(
+    pub(crate) fn new_already_spawned(
         id: PipelineId,
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         opener: Option<BrowsingContextId>,
         event_loop: Rc<EventLoop>,
+        group: BrowsingContextGroupRef,
         paint_proxy: PaintProxy,
         webview_hidden: bool,
         load_data: LoadData,
     ) -> Self {
         event_loop.add_webview(webview_id);
+        event_loop.note_page(id, webview_id, &load_data.url);
         let pipeline = Self {
             id,
             browsing_context_id,
             webview_id,
             opener,
             event_loop,
+            group,
             paint_proxy,
             url: load_data.url.clone(),
             children: vec![],
@@ -179,11 +204,13 @@ impl Pipeline {
             has_active_document: true,
             left_at: None,
             is_edited: false,
+            was_used: false,
         };
 
         if webview_hidden {
             pipeline.send_throttle_messages(true);
         }
+        pipeline.send_hidden_message(webview_hidden);
 
         pipeline
     }
@@ -261,6 +288,16 @@ impl Pipeline {
         // If the active document has gone away, throttle the WebView.
         if !self.has_active_document {
             self.send_throttle_messages(true);
+        }
+    }
+
+    /// Added for Sanderling: tells the page whether its tab is hidden, for `visibilitychange`.
+    pub(crate) fn send_hidden_message(&self, is_hidden: bool) {
+        if let Err(error) = self
+            .event_loop
+            .send(ScriptThreadMessage::SetHidden(self.id, is_hidden))
+        {
+            warn!("Sending SetHidden to script failed ({error}).");
         }
     }
 

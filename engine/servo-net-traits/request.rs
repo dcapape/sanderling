@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 use crate::ReferrerPolicy;
 use crate::blob_url_store::UrlWithBlobClaim;
-use crate::cookie_context::FramePlace;
-use crate::policy_container::{PolicyContainer, RequestPolicyContainer};
+use crate::cookie_context::{FramePlace, PassedOn};
+use crate::policy_container::{EmbedderPolicyValue, PolicyContainer, RequestPolicyContainer};
 use crate::pub_domains::{Site, is_same_site};
 use crate::resource_fetch_timing::ResourceTimingType;
 use crate::response::{RedirectTaint, Response};
@@ -477,6 +477,8 @@ pub struct RequestBuilder {
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
+    /// Added for Sanderling: a service worker passes on the request for a page.
+    pub passed_on: Option<Box<PassedOn>>,
 
     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
     pub service_workers_mode: ServiceWorkersMode,
@@ -538,6 +540,9 @@ pub struct RequestBuilder {
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
     pub is_internal_request: InternalRequest,
+    /// Sanderling: whether the browser asks for itself, such as for a newer version. Extensions
+    /// neither see nor change that. Processes with pages cannot set it.
+    pub is_browsers_own: bool,
 }
 
 impl RequestBuilder {
@@ -556,6 +561,7 @@ impl RequestBuilder {
             body: None,
             reload_navigation: false,
             history_navigation: false,
+            passed_on: None,
             service_workers_mode: ServiceWorkersMode::All,
             destination: Destination::None,
             synchronous: false,
@@ -581,6 +587,7 @@ impl RequestBuilder {
             initiator: Initiator::None,
             response_tainting: ResponseTainting::Basic,
             is_internal_request: Default::default(),
+            is_browsers_own: false,
             crash: None,
         }
     }
@@ -771,6 +778,7 @@ impl RequestBuilder {
         request.body = self.body;
         request.reload_navigation = self.reload_navigation;
         request.history_navigation = self.history_navigation;
+        request.passed_on = self.passed_on;
         request.service_workers_mode = self.service_workers_mode;
         request.destination = self.destination;
         request.synchronous = self.synchronous;
@@ -797,6 +805,7 @@ impl RequestBuilder {
         request.user_activation = self.user_activation;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
+        request.is_browsers_own = self.is_browsers_own;
         request
     }
 
@@ -832,6 +841,8 @@ pub struct Request {
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
+    /// Added for Sanderling: a service worker passes on the request for a page.
+    pub passed_on: Option<Box<PassedOn>>,
     /// <https://fetch.spec.whatwg.org/#concept-request-client>
     pub client: Option<RequestClient>,
     /// <https://fetch.spec.whatwg.org/#concept-request-window>
@@ -887,6 +898,9 @@ pub struct Request {
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
     pub is_internal_request: InternalRequest,
+    /// Sanderling: whether the browser asks for itself, such as for a newer version. Extensions
+    /// neither see nor change that. Processes with pages cannot set it.
+    pub is_browsers_own: bool,
 }
 
 impl Request {
@@ -908,6 +922,7 @@ impl Request {
             body: None,
             reload_navigation: false,
             history_navigation: false,
+            passed_on: None,
             client: None,
             traversable_for_user_prompts: TraversableForUserPrompts::Client,
             keep_alive: false,
@@ -935,6 +950,7 @@ impl Request {
             response_tainting: ResponseTainting::Basic,
             policy_container: RequestPolicyContainer::Client,
             is_internal_request: Default::default(),
+            is_browsers_own: false,
             crash: None,
         }
     }
@@ -1058,6 +1074,22 @@ impl Request {
     pub fn keep_alive_body_length(&self) -> u64 {
         assert!(self.keep_alive);
         self.body.body_length() as u64
+    }
+
+    /// Whether <https://fetch.spec.whatwg.org/#cross-origin-embedder-policy-allows-credentials>
+    /// returns false. Added for Sanderling.
+    pub fn embedder_policy_forbids_credentials(&self) -> bool {
+        let is_credentialless = self.client.as_ref().is_some_and(|client| {
+            client.policy_container.embedder_policy.value == EmbedderPolicyValue::Credentialless
+        });
+        if self.mode != RequestMode::NoCors || !is_credentialless {
+            return false;
+        }
+        let is_same_origin = matches!(
+            &self.origin,
+            Origin::Origin(origin) if *origin == self.current_url_with_blob_claim().origin()
+        );
+        !is_same_origin || self.redirect_taint_for_request() != RedirectTaint::SameOrigin
     }
 
     /// <https://fetch.spec.whatwg.org/#total-request-length>
@@ -1310,20 +1342,28 @@ pub fn convert_header_names_to_sorted_lowercase_set(
 }
 
 pub fn create_request_body_with_content(content: String) -> RequestBody {
-    let content_bytes = GenericSharedMemory::from_vec(content.into_bytes());
-    let content_len = content_bytes.len();
+    create_request_body_with_bytes(content.into_bytes())
+}
 
-    let (chunk_request_sender, chunk_request_receiver) = ipc::channel().unwrap();
+/// Added for Sanderling. The body can be sent again after a redirect.
+pub fn create_request_body_with_bytes(content: Vec<u8>) -> RequestBody {
+    let content = GenericSharedMemory::from_vec(content);
+    let length = content.len();
+    let (sender, receiver) = ipc::channel().unwrap();
+    give_bytes(receiver, content);
+    RequestBody::new(sender, BodySource::Object, Some(length))
+}
+
+fn give_bytes(receiver: ipc::IpcReceiver<BodyChunkRequest>, content: GenericSharedMemory) {
     ROUTER.add_typed_route(
-        chunk_request_receiver,
-        Box::new(move |message| {
-            let request = message.unwrap();
-            if let BodyChunkRequest::Connect(sender) = request {
-                let _ = sender.send(BodyChunkResponse::Chunk(content_bytes.clone()));
+        receiver,
+        Box::new(move |message| match message {
+            Ok(BodyChunkRequest::Connect(sender)) => {
+                let _ = sender.send(BodyChunkResponse::Chunk(content.clone()));
                 let _ = sender.send(BodyChunkResponse::Done);
-            }
+            },
+            Ok(BodyChunkRequest::Extract(receiver)) => give_bytes(receiver, content.clone()),
+            _ => {},
         }),
     );
-
-    RequestBody::new(chunk_request_sender, BodySource::Object, Some(content_len))
 }

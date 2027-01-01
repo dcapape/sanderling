@@ -26,7 +26,7 @@ use js::context::JSContext;
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -74,7 +74,7 @@ use crate::dom::document::{
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domstringlist::DOMStringList;
-use crate::dom::element::create::create_element;
+use crate::dom::element::create::{create_element, create_native_html_element};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::document_metadata::processingoptions::{
@@ -94,6 +94,7 @@ use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
 use crate::dom::security::csp::CspReporting;
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
 use crate::dom::shadowroot::IsUserAgentWidget;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
@@ -211,7 +212,7 @@ impl ServoParser {
         assert!(document.is_html_document());
 
         if let Some(input) = &input &&
-            Self::parse_simple_html_document(cx, document, input, &url)
+            Self::parse_simple_html_document(cx, document, input)
         {
             return;
         }
@@ -373,7 +374,6 @@ impl ServoParser {
         cx: &mut JSContext,
         document: &Document,
         input: &DOMString,
-        url: &ServoUrl,
     ) -> bool {
         let input = input.str();
         // What comes before the first element decides where the body starts.
@@ -387,7 +387,7 @@ impl ServoParser {
         // There is no doctype. The first element implies those around it.
         document.set_quirks_mode(ServoQuirksMode::Quirks);
         let reaction_stack = document.custom_element_reaction_stack();
-        let mut append = |cx: &mut JSContext, name, parent: &Node| {
+        let create = |cx: &mut JSContext, name| {
             let element = create_element_for_token(
                 cx,
                 QualName::new(None, ns!(html), name),
@@ -398,19 +398,24 @@ impl ServoParser {
                 &reaction_stack,
                 false,
             );
-            let element = DomRoot::upcast::<Node>(element);
-            Node::insert(cx, &element, parent, None, SuppressObserver::Unsuppressed);
-            element
+            DomRoot::upcast::<Node>(element)
         };
-        let root = append(cx, local_name!("html"), document.upcast());
-        append(cx, local_name!("head"), &root);
-        let body = append(cx, local_name!("body"), &root);
-        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Normal);
+        let insert = |cx: &mut JSContext, node: &Node, parent: &Node| {
+            Node::insert(cx, node, parent, None, SuppressObserver::Unsuppressed);
+        };
+        let root = create(cx, local_name!("html"));
+        insert(cx, &root, document.upcast());
+        let head = create(cx, local_name!("head"));
+        insert(cx, &head, &root);
+        // No script can see the document yet, so the body is filled before it goes in: nodes
+        // outside of a document are much cheaper to put together.
+        let body = create(cx, local_name!("body"));
+        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Fragment);
+        insert(cx, &body, &root);
 
         // As in `finish`.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
-        document.start_the_end_loading_phase();
-        document.finish_load(LoadType::PageSource(url.clone()), cx);
+        document.finish_load_without_browsing_context();
         true
     }
 
@@ -422,9 +427,76 @@ impl ServoParser {
         target: &Node,
         parsing_algorithm: ParsingAlgorithm,
     ) {
-        let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
+        // Sanderling: maintain an explicit parent stack instead of calling `GetParentNode()` on
+        // every `Step::Close`.
+        let mut parents: Vec<DomRoot<Node>> = Vec::new();
+        // Sanderling: for detached fragment parsing (`innerHTML`), link freshly created built-in
+        // HTML nodes directly without per-node script blockers, duplicate-attr scans, custom
+        // element lookups, or ancestor walks.
+        let fast_detached = parsing_algorithm == ParsingAlgorithm::Fragment &&
+            !target.is_connected() &&
+            !target.is_in_a_document_tree() &&
+            !target.is_in_a_shadow_tree();
+        if fast_detached {
+            document.add_script_and_layout_blocker();
+            for step in html.steps {
+                match step {
+                    simple_html::Step::Open {
+                        name,
+                        attributes: range,
+                    } => {
+                        // Sanderling: `simple_html` only emits built-in HTML tags without `is`, so
+                        // bypass custom element registry lookup and call `create_native_html_element`
+                        // directly.
+                        let element = create_native_html_element(
+                            cx,
+                            QualName::new(None, ns!(html), name),
+                            None,
+                            document,
+                            ElementCreator::ParserCreated(1),
+                            None,
+                        );
+                        element.set_initial_custom_element_state_to_uncustomized();
+                        if !range.is_empty() {
+                            element.attrs().reserve_exact(range.len());
+                            for (attr_name, value) in attributes.by_ref().take(range.len()) {
+                                element.set_attribute_from_simple_parser(
+                                    cx,
+                                    LocalName::from(attr_name),
+                                    DOMString::from(value),
+                                );
+                            }
+                        }
+                        if element.is_resettable() {
+                            element.reset(cx);
+                        }
+                        let node = DomRoot::upcast::<Node>(element);
+                        parent.append_detached_parser_child(cx, &node);
+                        parents.push(parent);
+                        parent = node;
+                    },
+                    simple_html::Step::Text(text) => {
+                        let text = Text::new(cx, DOMString::from(text), document);
+                        parent.append_detached_parser_child(cx, text.upcast());
+                    },
+                    simple_html::Step::Close => {
+                        let closed = parent;
+                        parent = parents.pop().expect("Closes match opens");
+                        if let Some(parent_elem) = parent.downcast::<Element>() &&
+                            let Some(child_elem) = closed.downcast::<Element>()
+                        {
+                            parent_elem.merge_child_subtree_filter(child_elem.subtree_filter());
+                        }
+                    },
+                }
+            }
+            document.remove_script_and_layout_blocker(cx);
+            return;
+        }
+
+        let reaction_stack = document.custom_element_reaction_stack();
         for step in html.steps {
             match step {
                 simple_html::Step::Open {
@@ -437,13 +509,13 @@ impl ServoParser {
                         .map(|(name, value)| {
                             ElementAttribute::new(
                                 QualName::new(None, ns!(), LocalName::from(name)),
-                                DOMString::from(value.into_owned()),
+                                DOMString::from(value),
                             )
                         })
                         .collect();
                     let element = create_element_for_token(
                         cx,
-                        QualName::new(None, ns!(html), LocalName::from(name)),
+                        QualName::new(None, ns!(html), name),
                         attributes,
                         document,
                         ElementCreator::ParserCreated(1),
@@ -453,10 +525,11 @@ impl ServoParser {
                     );
                     let element = DomRoot::upcast::<Node>(element);
                     Node::insert(cx, &element, &parent, None, SuppressObserver::Unsuppressed);
+                    parents.push(parent);
                     parent = element;
                 },
                 simple_html::Step::Text(text) => {
-                    let text = Text::new(cx, DOMString::from(text.into_owned()), document);
+                    let text = Text::new(cx, DOMString::from(text), document);
                     Node::insert(
                         cx,
                         text.upcast(),
@@ -466,7 +539,7 @@ impl ServoParser {
                     );
                 },
                 simple_html::Step::Close => {
-                    parent = parent.GetParentNode().expect("Closes match opens");
+                    parent = parents.pop().expect("Closes match opens");
                 },
             }
         }
@@ -891,8 +964,15 @@ impl ServoParser {
             if self.script_nesting_level.get() == 0 {
                 ScriptThread::render_while_parsing(cx, &self.document);
             }
-            let script = match feed(cx, &self.tokenizer) {
+            let result = feed(cx, &self.tokenizer);
+            self.run_finished_svg_scripts(cx);
+            if self.aborted.get() {
+                return;
+            }
+            let script = match result {
                 TokenizerResult::Done => return,
+                // Only if one of those wrote into the document that it had opened itself.
+                TokenizerResult::Script(_) if self.suspended.get() => return,
                 TokenizerResult::EncodingIndicator(_) => continue,
                 TokenizerResult::Script(script) => script,
             };
@@ -924,6 +1004,29 @@ impl ServoParser {
                 return;
             }
         }
+    }
+
+    /// Sanderling: runs the scripts in inline `<svg>` elements. The parser does not stop at their
+    /// ends, so this comes a little late for them, but still before any later script of HTML. They
+    /// cannot write into the document, as nobody knows any more where they were.
+    fn run_finished_svg_scripts(&self, cx: &mut JSContext) {
+        let scripts = self.document.take_finished_svg_scripts();
+        if scripts.is_empty() {
+            return;
+        }
+        let script_nesting_level = self.script_nesting_level.replace(0);
+        self.document.incr_ignore_destructive_writes_counter();
+        for script in scripts {
+            if self.aborted.get() {
+                break;
+            }
+            if is_execution_stack_empty() {
+                self.document.window().perform_a_microtask_checkpoint(cx);
+            }
+            script.run_after_parsing(cx);
+        }
+        self.document.decr_ignore_destructive_writes_counter();
+        self.script_nesting_level.set(script_nesting_level);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#abort-a-parser>
@@ -988,6 +1091,7 @@ impl ServoParser {
         // TODO
         // Step 2. Set the insertion point to undefined.
         self.tokenizer.end(cx);
+        self.run_finished_svg_scripts(cx);
         self.replace_unreadable_xml(cx);
         // Step 3. Update the current document readiness to "interactive".
         self.document
@@ -1181,6 +1285,8 @@ pub(crate) struct ParserContext {
     /// will be a non-aliased copy of the origin.
     source_origin: Option<MutableOrigin>,
     document: Option<Trusted<Document>>,
+    /// Added for Sanderling: the policies of the page that opened this one.
+    initiator_policy_container: Option<Arc<PolicyContainer>>,
 }
 
 impl ParserContext {
@@ -1214,7 +1320,13 @@ impl ParserContext {
             target_snapshot_params,
             source_origin,
             document: None,
+            initiator_policy_container: None,
         }
+    }
+
+    /// Added for Sanderling: the policies of the page that opened this one.
+    pub(crate) fn set_initiator_policy_container(&mut self, policies: Option<Arc<PolicyContainer>>) {
+        self.initiator_policy_container = policies;
     }
 
     pub(crate) fn set_policy_container(&mut self, policy_container: Option<Arc<PolicyContainer>>) {
@@ -1249,10 +1361,14 @@ impl ParserContext {
         PolicyContainer {
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
             csp_list: parse_csp_list_from_metadata(&metadata.headers),
-            // TODO Step 4. If environment is non-null, then set result's embedder policy to the
+            // Step 4. If environment is non-null, then set result's embedder policy to the
             // result of obtaining an embedder policy given response and environment.
             // Otherwise, set it to "unsafe-none".
-            embedder_policy: Default::default(),
+            embedder_policy: metadata
+                .headers
+                .as_ref()
+                .map(|headers| EmbedderPolicy::from_response(&metadata.final_url, headers))
+                .unwrap_or_default(),
             // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy` header given response. [REFERRERPOLICY]
             referrer_policy: ReferrerPolicy::parse_header_for_response(&metadata.headers),
         }
@@ -1622,7 +1738,7 @@ impl ParserContext {
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let (policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
+        let (mut policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
             metadata
                 .as_ref()
                 .map(|metadata| {
@@ -1643,6 +1759,14 @@ impl ParserContext {
                     )
                 })
                 .unwrap_or_default();
+        // Added for Sanderling: a page without a server has the embedder policy of the page that
+        // opened it, see
+        // <https://html.spec.whatwg.org/multipage/#determining-navigation-params-policy-container>.
+        if let Some(initiator) = &self.initiator_policy_container &&
+            (metadata.as_ref()).is_some_and(|metadata| metadata.final_url.is_local_scheme())
+        {
+            policy_container.embedder_policy = initiator.embedder_policy.clone();
+        }
 
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived
@@ -1783,7 +1907,9 @@ impl ParserContext {
                         .expect("CrashHTML Resource not valid utf8");
                     page.replace("${details}", &details)
                 },
-                NetworkError::UnsupportedScheme |
+                NetworkError::UnsupportedScheme => {
+                    failed_page("Web pages may not open addresses of this kind.", false)
+                },
                 NetworkError::CorsGeneral |
                 NetworkError::CrossOriginResponse |
                 NetworkError::CorsCredentials |
@@ -2008,6 +2134,12 @@ fn insert(
         },
         NodeOrText::AppendText(t) => {
             // https://html.spec.whatwg.org/multipage/#insert-a-character
+            // > If the adjusted insertion location is in a Document node, then return.
+            //
+            // Sanderling: the page can have taken away the root element.
+            if parent.is::<Document>() {
+                return;
+            }
             let text = reference_child
                 .and_then(Node::GetPreviousSibling)
                 .or_else(|| parent.GetLastChild())
@@ -2037,6 +2169,9 @@ pub(crate) struct Sink {
     /// an element ends that is not HTML, so it is over once something else comes. Without this,
     /// the stylesheet would be read again after each of its lines.
     open_svg_style: MutNullableDom<SVGStyleElement>,
+    /// Sanderling: the same for the `<script>` of an SVG in an HTML page. It runs when the parser
+    /// takes its next break, see `ServoParser::run_finished_svg_scripts`.
+    open_svg_script: MutNullableDom<SVGScriptElement>,
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
@@ -2057,6 +2192,9 @@ impl Sink {
     fn close_svg_style(&self, cx: &mut JSContext) {
         if let Some(style) = self.open_svg_style.take() {
             style.style_block().popped(cx, style.upcast());
+        }
+        if let Some(script) = self.open_svg_script.take() {
+            self.document.add_finished_svg_script(&script);
         }
     }
 }
@@ -2137,6 +2275,14 @@ impl TreeSink for Sink {
         if let Some(style) = element.downcast::<SVGStyleElement>() {
             style.style_block().set_open();
             self.open_svg_style.set(Some(style));
+        }
+        if let Some(script) = element.downcast::<SVGScriptElement>() {
+            if self.parsing_algorithm == ParsingAlgorithm::Fragment {
+                // As for the scripts of HTML in `innerHTML`.
+                script.forget(cx);
+            } else if self.document.is_html_document() {
+                self.open_svg_script.set(Some(script));
+            }
         }
         Dom::from_ref(element.upcast())
     }
@@ -2248,9 +2394,13 @@ impl TreeSink for Sink {
 
         // Text that is not for it.
         if matches!(child, NodeOrText::AppendText(_)) &&
-            self.open_svg_style
+            (self
+                .open_svg_style
                 .get()
-                .is_some_and(|style| *style.upcast::<Node>() != **parent)
+                .is_some_and(|style| *style.upcast::<Node>() != **parent) ||
+                self.open_svg_script
+                    .get()
+                    .is_some_and(|script| *script.upcast::<Node>() != **parent))
         {
             self.close_svg_style(cx);
         }
@@ -2298,9 +2448,9 @@ impl TreeSink for Sink {
             Some(DOMString::from(String::from(system_id))),
             doc,
         );
-        doc.upcast::<Node>()
-            .AppendChild(cx, doctype.upcast())
-            .expect("Appending failed");
+        // Sanderling: a page that writes can have put a doctype or an element there before, and then
+        // this one is left out.
+        let _ = doc.upcast::<Node>().AppendChild(cx, doctype.upcast());
     }
 
     #[expect(unsafe_code)]
@@ -2346,7 +2496,11 @@ impl TreeSink for Sink {
         let cx = &mut cx;
 
         while let Some(ref child) = node.GetFirstChild() {
-            new_parent.AppendChild(cx, child).unwrap();
+            // Changed for Sanderling: a script can have put `new_parent` into `node`, because custom
+            // elements run it in between.
+            if new_parent.AppendChild(cx, child).is_err() {
+                break;
+            }
         }
     }
 

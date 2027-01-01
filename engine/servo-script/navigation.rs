@@ -13,7 +13,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
-use http::{HeaderValue, header};
+use http::{HeaderValue, Method, header};
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::page_redirects;
@@ -32,8 +32,9 @@ use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use servo_constellation_traits::navigation_entries::NavigationState;
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
+    LeavingWindow, LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
     TargetSnapshotParams,
 };
 use servo_url::origin::is_local_with_origin;
@@ -41,11 +42,14 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use url::Position;
 
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::document::AbortReason;
+use crate::dom::document::{AbortReason, Document};
 use crate::dom::element::Element;
+use crate::dom::history::PushOrReplace;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::navigation::navigation::{NavigateSource, Outcome};
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
@@ -180,6 +184,8 @@ pub(crate) struct InProgressLoad {
     pub(crate) activity: DocumentActivity,
     /// Window is throttled, running timers at a heavily limited rate.
     pub(crate) throttled: bool,
+    /// Added for Sanderling: whether the tab is hidden.
+    pub(crate) is_hidden: bool,
     /// Timestamp reporting the time when the browser started this load.
     #[no_trace]
     pub(crate) navigation_start: CrossProcessInstant,
@@ -217,6 +223,7 @@ impl InProgressLoad {
             viewport_details: new_pipeline_info.viewport_details,
             activity: DocumentActivity::FullyActive,
             throttled: false,
+            is_hidden: false,
             navigation_start: CrossProcessInstant::now(),
             load_data: new_pipeline_info.load_data,
             url_list: vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(url)],
@@ -456,23 +463,40 @@ fn navigate_to_fragment(
     window: &Window,
     url: &ServoUrl,
     history_handling: NavigationHistoryBehavior,
+    source: NavigateSource,
+    navigation_state: NavigationState,
 ) {
     let doc = window.Document();
     // Step 1. Let navigation be navigable's active window's navigation API.
-    // TODO
     // Step 2. Let destinationNavigationAPIState be navigable's active session history entry's navigation API state.
-    // TODO
     // Step 3. If navigationAPIState is not null, then set destinationNavigationAPIState to navigationAPIState.
-    // TODO
+    let navigation = window.existing_navigation();
+    let state = navigation_state.or_else(|| navigation.as_ref()?.current_state());
+    let push_or_replace = if history_handling == NavigationHistoryBehavior::Replace {
+        PushOrReplace::Replace
+    } else {
+        PushOrReplace::Push
+    };
 
     // Step 4. Let continue be the result of firing a push/replace/reload navigate event
     // at navigation with navigationType set to historyHandling, isSameDocument set to true,
     // userInvolvement set to userInvolvement, sourceElement set to sourceElement,
     // destinationURL set to url, and navigationAPIState set to destinationNavigationAPIState.
-    // TODO
-    // Step 5. If continue is false, then return.
-    // TODO
+    if let Some(navigation) = navigation {
+        let kind = match push_or_replace {
+            PushOrReplace::Push => NavigationType::Push,
+            PushOrReplace::Replace => NavigationType::Replace,
+        };
+        let outcome =
+            navigation.fire_for_place(cx, kind, url, true, source, state.clone(), None);
+        // Step 5. If continue is false, then return.
+        if outcome != Outcome::GoesOn {
+            return;
+        }
+    }
 
+    let history = window.History(cx);
+    history.remember_scroll_position();
     // Step 6. Let historyEntry be a new session history entry, with
     // Step 7. Let entryToReplace be navigable's active session history entry if historyHandling is "replace", otherwise null.
     // Step 8. Let history be navigable's active document's history object.
@@ -480,13 +504,9 @@ fn navigate_to_fragment(
     // Step 10. Let scriptHistoryLength be history's length.
     // Step 11. If historyHandling is "push", then:
     // Step 13. Set navigable's active session history entry to historyEntry.
-    window.send_to_constellation(ScriptToConstellationMessage::NavigatedToFragment(
-        url.clone(),
-        history_handling,
-    ));
     // Step 12. Set navigable's active document's URL to url.
     let old_url = doc.url();
-    doc.set_url(url.clone());
+    history.enter_fragment(cx, url, push_or_replace, state);
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
     doc.update_document_for_history_step_application(&old_url, url);
@@ -508,6 +528,7 @@ pub(crate) fn navigate(
     history_handling: NavigationHistoryBehavior,
     force_reload: bool,
     mut load_data: LoadData,
+    source: NavigateSource,
 ) {
     let document = window.Document();
 
@@ -525,8 +546,20 @@ pub(crate) fn navigate(
     // Step 3. Let initiatorOriginSnapshot be sourceDocument's origin.
     let initiator_origin_snapshot = &load_data.load_origin;
 
-    // TODO: Important re security. See https://github.com/servo/servo/issues/23373
-    // Step 5. check that the source browsing-context is "allowed to navigate" this window.
+    // Step 5. If sourceDocument's node navigable is not allowed by sandboxing to navigate navigable
+    // given sourceSnapshotParams, then return.
+    //
+    // Changed for Sanderling: Servo did not check it, so that a frame with a `sandbox` attribute
+    // could send the page around it elsewhere.
+    if let Some(source) = load_data
+        .creator_pipeline_id
+        .filter(|source| *source != window.pipeline_id())
+        .and_then(ScriptThread::find_document) &&
+        !document.is_initial_about_blank() &&
+        !is_allowed_by_sandboxing_to_navigate(&source, &window.window_proxy())
+    {
+        return warn!("The sandbox of a frame keeps it from sending another window elsewhere");
+    }
 
     // Step 4 and 5
     let pipeline_id = window.pipeline_id();
@@ -547,7 +580,10 @@ pub(crate) fn navigate(
         // Note: `targetNavigable` is not actually defined in the spec, "active document" is
         // assumed to be the correct reference based on WPT results
         if let LoadOrigin::Script(initiator_origin) = initiator_origin_snapshot {
-            if load_data.url == document.url() && initiator_origin.same_origin(&*document.origin())
+            // Changed for Sanderling: a form that sends something makes a new entry in other browsers.
+            if load_data.url == document.url() &&
+                load_data.method == Method::GET &&
+                initiator_origin.same_origin(&*document.origin())
             {
                 NavigationHistoryBehavior::Replace
             } else {
@@ -585,9 +621,41 @@ pub(crate) fn navigate(
     {
         // Step 14.1. Navigate to a fragment given navigable, url, historyHandling,
         // userInvolvement, sourceElement, navigationAPIState, and navigationId.
-        navigate_to_fragment(cx, window, &load_data.url, history_handling);
+        let state = load_data.navigation_state;
+        navigate_to_fragment(cx, window, &load_data.url, history_handling, source, state);
         // Step 14.2. Return.
         return;
+    }
+
+    // Added for Sanderling: the page hears of it, and may do it by itself. This is step 21, but the
+    // steps before it already hold the page around this one up.
+    if load_data.url.scheme() != "javascript" &&
+        let Some(navigation) = window.existing_navigation() &&
+        let LoadOrigin::Script(initiator_origin) = &load_data.load_origin &&
+        initiator_origin.same_origin_domain(&document.origin().snapshot())
+    {
+        let kind = if force_reload {
+            NavigationType::Reload
+        } else if history_handling == NavigationHistoryBehavior::Replace {
+            NavigationType::Replace
+        } else {
+            NavigationType::Push
+        };
+        let state = load_data
+            .navigation_state
+            .clone()
+            .or_else(|| navigation.current_state().filter(|_| force_reload));
+        let outcome =
+            navigation.fire_for_place(cx, kind, &load_data.url, false, source, state, None);
+        if outcome != Outcome::GoesOn {
+            return;
+        }
+    }
+
+    // Sanderling: a form that was sent before, but whose turn has not come yet, stays here, as in
+    // Chromium.
+    if load_data.url.scheme() != "javascript" {
+        window.set_ongoing_navigation();
     }
 
     // Step 15. If navigable's parent is non-null, then set navigable's is delaying load events to true.
@@ -633,6 +701,7 @@ pub(crate) fn navigate(
             let target_window = target_window.root();
             let initiator_window = initiator_window.root();
             if ScriptThread::navigate_to_javascript_url(cx, initiator_window.upcast(), target_window.upcast(), &mut load_data, None, None) {
+                target_window.count_departure();
                 target_window
                     .as_global_scope()
                     .script_to_constellation_chan()
@@ -696,10 +765,137 @@ pub(crate) fn navigate(
     // given navigable, "navigate", sourceSnapshotParams, targetSnapshotParams,
     // userInvolvement, navigationId, navigationParams, cspNavigationType,
     // with allowPOST set to true and completionSteps set to the following step:
+    window.count_departure();
     window.send_to_constellation(ScriptToConstellationMessage::LoadUrl(
         load_data,
         history_handling,
         target_snapshot_params,
+    ));
+}
+
+/// Added for Sanderling: <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
+pub(crate) fn is_allowed_by_sandboxing_to_navigate(source: &Document, target: &WindowProxy) -> bool {
+    let flags = source.active_sandboxing_flag_set();
+    if flags.is_empty() {
+        return true;
+    }
+    let Some(source_proxy) = source.browsing_context() else {
+        return false;
+    };
+    let is_in = |mut inner: &WindowProxy, outer: &WindowProxy| loop {
+        if inner.browsing_context_id() == outer.browsing_context_id() {
+            return true;
+        }
+        match inner.parent() {
+            Some(parent) => inner = parent,
+            None => return false,
+        }
+    };
+    // Step 1. If source is target, then return true.
+    // Step 2. If source is an ancestor of target, then return true.
+    if is_in(target, &source_proxy) {
+        return true;
+    }
+    // Step 3. If target is an ancestor of source, then:
+    if target.parent().is_none() && is_in(&source_proxy, target) {
+        // Step 3.2. If sourceSnapshotParams's has transient activation is true, and its sandboxing
+        // flags has the flag for top-level navigation with user activation, then return false.
+        // Step 3.3. The same without activation.
+        let flag = if source.window().has_transient_activation() {
+            SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITH_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+        } else {
+            SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITHOUT_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+        };
+        return !flags.contains(flag);
+    }
+    // Step 4.1. If source is target's one permitted sandboxed navigator, then return true.
+    if target.parent().is_none() &&
+        target.opener_id() == Some(source_proxy.browsing_context_id())
+    {
+        return true;
+    }
+    // Step 5. If sourceSnapshotParams's sandboxing flags has the sandboxed navigation browsing
+    // context flag, then return false.
+    !flags.contains(SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG)
+}
+
+/// Added for Sanderling: sends a window of another process to where `load_data` leads. This only
+/// has the checks that belong to `source`; the constellation decides whether it may, and that
+/// process has the rest of [`navigate`], in [`leave_for_other`].
+///
+/// Returns whether the `sandbox` attribute of a frame allows it.
+pub(crate) fn navigate_elsewhere(
+    source: &Document,
+    target: &WindowProxy,
+    history_handling: NavigationHistoryBehavior,
+    mut load_data: LoadData,
+) -> bool {
+    if !is_allowed_by_sandboxing_to_navigate(source, target) {
+        return false;
+    }
+    let window = source.window();
+    load_data.has_transient_activation = window.has_transient_activation();
+    window.send_to_constellation(ScriptToConstellationMessage::NavigateWindow(
+        target.browsing_context_id(),
+        load_data,
+        history_handling,
+        window.has_sticky_activation(),
+    ));
+    true
+}
+
+/// Added for Sanderling: the page of `window` is sent elsewhere by one of another process. These
+/// are the steps of [`navigate`] that need the page that is there.
+pub(crate) fn leave_for_other(
+    cx: &mut JSContext,
+    window: &Window,
+    history_handling: NavigationHistoryBehavior,
+    place_in_page: Option<ServoUrl>,
+) {
+    let document = window.Document();
+    if document.is_prompting_or_unloading() {
+        return;
+    }
+    // Steps 12 and 13. An address of another page is always pushed for "auto", as the two origins
+    // are not the same.
+    let history_handling = if document.is_initial_about_blank() {
+        NavigationHistoryBehavior::Replace
+    } else if history_handling == NavigationHistoryBehavior::Auto {
+        NavigationHistoryBehavior::Push
+    } else {
+        history_handling
+    };
+    if let Some(url) = place_in_page {
+        let source = NavigateSource::default();
+        return navigate_to_fragment(cx, window, &url, history_handling, source, None);
+    }
+    let window_proxy = window.window_proxy();
+    if window_proxy.parent().is_some() {
+        window_proxy.start_delaying_load_events_mode();
+    }
+    let target_snapshot_params = snapshot_target_snapshot_params(&window_proxy);
+    if !document.check_if_unloading_is_cancelled(cx, false) {
+        return;
+    }
+    let trusted_document = Trusted::new(&*document);
+    window
+        .task_manager()
+        .navigation_and_traversal_task_source()
+        .queue(task!(abort_a_document_and_its_descendants: move |cx| {
+            trusted_document.root().abort_a_document_and_its_descendants(cx, AbortReason::Navigate);
+        }));
+    window.count_departure();
+    let is_top_level = window.is_top_level();
+    window.send_to_constellation(ScriptToConstellationMessage::LeavesForOther(
+        history_handling,
+        LeavingWindow {
+            target_snapshot_params,
+            creation_sandboxing_flag_set: document
+                .creation_sandboxing_flag_set_considering_parent_iframe(),
+            inherited_secure_context: (!is_top_level).then(|| window.IsSecureContext()),
+            has_trustworthy_ancestor_origin: !is_top_level &&
+                document.has_trustworthy_ancestor_origin(),
+        },
     ));
 }
 

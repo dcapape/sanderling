@@ -95,6 +95,23 @@ pub fn process_memory() -> Option<usize> {
     None
 }
 
+/// Sanderling: whether other programs could use what this one can do without, where that is easy to
+/// know.
+pub fn is_memory_short() -> bool {
+    #[cfg(all(windows, sanderling_memory_enabled))]
+    return sanderling_memory::is_memory_short();
+    #[cfg(not(all(windows, sanderling_memory_enabled)))]
+    false
+}
+
+/// Sanderling: how much of the computer's memory nobody uses, in bytes, where that is easy to know.
+pub fn unused_memory() -> Option<usize> {
+    #[cfg(all(windows, sanderling_memory_enabled))]
+    return sanderling_memory::unused_memory();
+    #[cfg(not(all(windows, sanderling_memory_enabled)))]
+    None
+}
+
 type EnclosingSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
 
 /// # Safety
@@ -235,7 +252,19 @@ mod platform {
     /// Sanderling: keep the heap small. Call this first thing in `main`.
     ///
     /// On Linux, the system may use huge pages, which keep a lot of memory that is never used.
+    ///
+    /// The decoders of films and the graphics driver use the C library's allocator there. It gives
+    /// large blocks back when they are freed, but only until the first one is: then it takes blocks of
+    /// that size for common, and keeps them for the thread. Each film has threads of its own, so the
+    /// pictures of every film that was ever played stayed, about 30 MB for one in full HD. With a
+    /// limit that is set, it does not learn.
     pub fn save_memory() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: no preconditions.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+        }
         #[cfg(target_os = "linux")]
         unsafe {
             libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
@@ -255,6 +284,14 @@ mod platform {
             #[cfg(windows)]
             _heapmin();
         }
+    }
+
+    /// Sanderling: tells the system that this process will need hardly any of its memory soon.
+    /// Windows then uses the room for others, and brings back what is touched. Other systems find
+    /// that out by themselves.
+    pub fn set_memory_aside() {
+        #[cfg(windows)]
+        sanderling_memory::set_aside();
     }
 
     #[cfg(windows)]

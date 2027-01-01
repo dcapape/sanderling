@@ -26,6 +26,9 @@ pub struct Settings {
     pub start_pages: Vec<Url>,
     /// Whether the tabs that were open when the browser closed open again when it starts.
     pub reopen_tabs: bool,
+    /// Whether none of these loads before it is chosen, not even the one that was in front. The
+    /// browser then starts with an empty tab beside them.
+    pub start_asleep: bool,
     /// Whether the browser is light or dark. None is as the system is.
     pub appearance: Option<Appearance>,
     /// Whether the window has the system's title bar, and not our own with the tabs in it. On
@@ -45,6 +48,8 @@ pub struct Settings {
     pub tabs_width: Option<f64>,
     /// How wide the side panel of extensions is.
     pub panel_width: Option<f64>,
+    /// How wide the developer tools (F12) are.
+    pub devtools_width: Option<f64>,
     /// None is the system's folder for downloads.
     pub downloads: Option<PathBuf>,
     /// How large pages are, where 1 is normal.
@@ -59,16 +64,26 @@ pub struct Settings {
     pub ads_allowed_on: Vec<String>,
     /// Whether windows that pages open without a click are blocked. None is yes.
     pub pop_up_blocking: Option<bool>,
+    /// Whether sites are told not to sell or share the user's data, with Global Privacy Control.
+    /// None is yes.
+    pub privacy_control: Option<bool>,
     /// The sites that may open them anyway, such as `example.com`.
     pub pop_ups_allowed_on: Vec<String>,
     /// The sites that may reach this computer and the network around it, such as `example.com`.
     /// Other sites on the internet cannot.
     pub local_network_allowed_on: Vec<String>,
+    /// Sites that may use the camera without a question, as `capture::site` calls them.
+    pub camera_allowed_on: Vec<String>,
+    /// The same for the microphone.
+    pub microphone_allowed_on: Vec<String>,
     /// Whether the proxy counts that is set for the whole computer. None is yes. One that an
     /// extension has set counts in any case.
     pub system_proxy: Option<bool>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
+    /// Whether the graphics card decodes videos if it can. None is yes. For drivers that make
+    /// mistakes.
+    pub hardware_decoding: Option<bool>,
     /// Whether code can be pasted into the console (F12). The user has to allow it once.
     pub console_pasting: bool,
     /// Whether pages run in a sandbox. None is yes. For computers where it does not
@@ -77,13 +92,22 @@ pub struct Settings {
     /// Whether the page behind a link may be fetched before it is clicked, when the mouse is over it
     /// for a while. None is yes.
     pub guess_links: Option<bool>,
+    /// Whether Gmail is loaded before the user opens it, see `ahead.rs`. It takes much memory.
+    pub gmail_ahead: bool,
     /// Whether a site gets the machine code of its scripts that an earlier visit made, while the
     /// browser runs. None is yes. For the day when that code turns out to be wrong.
     pub machine_code: Option<bool>,
+    /// Whether that code is also there after the browser was closed. None is yes. See
+    /// docs/persistent-machine-code.md.
+    pub machine_code_on_disk: Option<OnDisk>,
+    /// How many MiB it may take there. None is 128.
+    pub machine_code_megabytes: Option<u64>,
     /// Whether the pages that the user goes to are kept. None is yes.
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.
     pub updates: Option<bool>,
+    /// The same for extensions.
+    pub extension_updates: Option<bool>,
     /// Whether the browser reports once a day that it was used, see `usage.rs`. None is yes.
     pub usage_report: Option<bool>,
     /// Whether Ctrl+Tab goes through the tabs as they stand, and not to the last used one.
@@ -94,6 +118,17 @@ pub struct Settings {
     pub paper: Option<Paper>,
     /// Whether the backgrounds of pages are printed.
     pub print_backgrounds: bool,
+}
+
+/// Which machine code is kept on the disk.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDisk {
+    /// All that is made of scripts that are loaded again. What was used last stays.
+    All,
+    /// What saves enough for its room.
+    Choosy,
+    Nothing,
 }
 
 impl Settings {
@@ -176,12 +211,13 @@ mod tests {
 
     #[test]
     fn keeps_what_it_understands() {
-        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false}"#;
+        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false, "start_asleep": true}"#;
         let settings = Settings::read(text).unwrap();
         assert_eq!(settings.zoom, Some(1.5));
         assert_eq!(settings.webgl, None);
         assert_eq!(settings.appearance, Some(Appearance::Dark));
         assert_eq!(settings.ad_blocking, Some(false));
+        assert!(settings.start_asleep);
         assert!(Settings::read(b"{").is_err());
     }
 

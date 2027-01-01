@@ -70,6 +70,7 @@ use crate::dom::types::{
 };
 use crate::dom::window::Window;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::machine_code;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
@@ -422,6 +423,25 @@ struct ModuleContext {
     policy_container: Option<Arc<PolicyContainer>>,
 }
 
+impl ModuleContext {
+    /// Steps 1.1 to 1.4 of <https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script>'s
+    /// step 13. Changed for Sanderling: these were in `process_response_eof`.
+    fn give_up(&self, cx: &mut JSContext, global: &GlobalScope) {
+        // Step 1.1. Let callbacks be moduleMap[(url, moduleType)].
+        // Step 1.2. Remove moduleMap[(url, moduleType)].
+        let Some(ModuleStatus::Fetching(callbacks)) = global.with_module_map(|module_map| {
+            module_map.safe_borrow_mut(cx).remove(&self.module_request)
+        }) else {
+            return error!("Processing response for a non pending module request");
+        };
+
+        // Step 1.3. For each callback of callbacks: run callback given null.
+        for callback in callbacks {
+            (callback)(cx, None);
+        }
+    }
+}
+
 impl FetchResponseListener for ModuleContext {
     // TODO(cybai): Perhaps add custom steps to perform fetch here?
     fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
@@ -470,21 +490,7 @@ impl FetchResponseListener for ModuleContext {
         // status is not an ok status, then:
         if let (Err(error), _) | (_, Err(error)) = (response.as_ref(), self.status.as_ref()) {
             error!("Fetching module script failed {:?}", error);
-            // Step 1.1. Let callbacks be moduleMap[(url, moduleType)].
-            // Step 1.2. Remove moduleMap[(url, moduleType)].
-            let Some(ModuleStatus::Fetching(callbacks)) = global.with_module_map(|module_map| {
-                module_map.safe_borrow_mut(cx).remove(&self.module_request)
-            }) else {
-                return error!("Processing response for a non pending module request");
-            };
-
-            // Step 1.3. For each callback of callbacks: run callback given null.
-            for callback in callbacks {
-                (callback)(cx, None);
-            }
-
-            // Step 1.4. Return.
-            return;
+            return self.give_up(cx, global);
         }
 
         let metadata = self.metadata.take().unwrap();
@@ -495,10 +501,14 @@ impl FetchResponseListener for ModuleContext {
             let workerscope = global.downcast::<WorkerGlobalScope>().expect(
                 "We only need a policy container when initializing a worker's globalscope.",
             );
-            workerscope.process_response_for_workerscope(&metadata, &policy_container);
+            if !workerscope.process_response_for_workerscope(&metadata, &policy_container) {
+                error!("A worker does not fit the embedder policy of its page");
+                return self.give_up(cx, global);
+            }
         }
 
         let final_url = metadata.final_url;
+        machine_code::note_headers(&final_url, metadata.headers.as_deref());
 
         // Step 2. Let mimeType be the result of extracting a MIME type from response's header list.
         let mime_type: Option<Mime> = metadata.content_type.map(Serde::into_inner).map(Into::into);
@@ -1229,7 +1239,11 @@ pub(crate) fn fetch_a_single_module_script(
     // Step 10. If destination is "worker", "sharedworker", or "serviceworker", and isTopLevel is true,
     // then set request's mode to "same-origin".
     let mode = match destination {
-        Destination::Worker | Destination::SharedWorker if is_top_level => RequestMode::SameOrigin,
+        Destination::Worker | Destination::SharedWorker | Destination::ServiceWorker
+            if is_top_level =>
+        {
+            RequestMode::SameOrigin
+        },
         _ => RequestMode::CorsMode,
     };
 

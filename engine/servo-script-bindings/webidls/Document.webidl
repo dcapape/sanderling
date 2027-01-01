@@ -126,7 +126,8 @@ partial /*sealed*/ interface Document {
   [SameObject]
   readonly attribute HTMLCollection scripts;
   NodeList getElementsByName(DOMString elementName);
-  readonly attribute HTMLScriptElement? currentScript;
+  // `HTMLOrSVGScriptElement` in the specification.
+  readonly attribute Element? currentScript;
 
   // dynamic markup insertion
   [CEReactions, Throws]
@@ -157,6 +158,8 @@ partial /*sealed*/ interface Document {
 
   // special event handler IDL attributes that only apply to Document objects
   [LegacyLenientThis] attribute EventHandler onreadystatechange;
+  // Added for Sanderling.
+  attribute EventHandler onvisibilitychange;
 
   // also has obsolete members
 };
@@ -167,17 +170,11 @@ partial interface Document {
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString fgColor;
 
-  // https://github.com/servo/servo/issues/8715
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString linkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString linkColor;
 
-  // https://github.com/servo/servo/issues/8716
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString vlinkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString vlinkColor;
 
-  // https://github.com/servo/servo/issues/8717
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString alinkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString alinkColor;
 
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString bgColor;
@@ -214,13 +211,13 @@ Document includes DocumentOrShadowRoot;
 partial interface Document {
   // Sanderling: not in any standard, but in all other browsers.
   Range? caretRangeFromPoint(double x, double y);
-  // CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
+  CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
   readonly attribute Element? scrollingElement;
 };
 
-// dictionary CaretPositionFromPointOptions {
-//   sequence<ShadowRoot> shadowRoots = [];
-// };
+dictionary CaretPositionFromPointOptions {
+  sequence<ShadowRoot> shadowRoots = [];
+};
 
 // https://w3c.github.io/selection-api/#dom-document
 partial interface Document {

@@ -7,7 +7,7 @@ use j8framework::ValueKind;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use j8framework::{Error, ErrorKind, JsObject, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value};
+use j8framework::{Error, ErrorKind, JsObject, JsStr, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value};
 use j8framework::{LastMatch, ScopeLocal, Static};
 
 use crate::buffer::Buffers;
@@ -819,9 +819,22 @@ impl Regexps {
         }
         // A search that begins in the middle of a pair begins with the pair.
         let mut from = Self::whole(start, |i| units.get(i).copied());
+        // How often it is asked whether to stop before the search goes on with notes of what it tried.
+        let left = core::cell::Cell::new(16 + units.len().saturating_sub(from) / 512);
         loop {
             Self::awake(stop)?;
-            let Some(m) = c.regex().first_from_utf16(units, from, &|| stop.observe()).map_err(Self::halted)? else { return Ok(None) };
+            let much = || {
+                left.set(left.get().saturating_sub(1));
+                left.get() == 0 && c.fast().is_some()
+            };
+            let found = c.regex().first_from_utf16(units, from, &|| stop.observe() || much());
+            if found.is_err() && left.get() == 0 {
+                Self::awake(stop)?;
+                if let Some(found) = Self::in_points(c, units, from, stop)? {
+                    return Ok(found);
+                }
+            }
+            let Some(m) = found.map_err(Self::halted)? else { return Ok(None) };
             let end = m.range().end;
             let splits = end > 0 && units.get(end - 1).is_some_and(|&u| Surrogate::lead(u.into())) && units.get(end).is_some_and(|&u| Surrogate::trail(u.into()));
             if !splits {
@@ -832,6 +845,22 @@ impl Regexps {
                 from += 1;
             }
         }
+    }
+
+    /// As [`Self::first_match`] for a pattern that takes pairs as one, with the program for single units: slower to begin, but no way is tried twice.
+    fn in_points(c: &Compiled, units: &[u16], from: usize, stop: &Termination) -> Result<Option<Option<regress::Match>>, Error> {
+        let (mut points, mut places) = (Vec::with_capacity(units.len()), Vec::with_capacity(units.len() + 1));
+        let mut at = 0;
+        for point in char::decode_utf16(units.iter().copied()) {
+            places.push(at);
+            at += point.as_ref().map_or(1, |c| c.len_utf16());
+            points.push(point.map_or_else(|e| e.unpaired_surrogate().into(), u32::from));
+        }
+        places.push(at);
+        let start = places.partition_point(|&at| at < from);
+        let there = |r: core::ops::Range<usize>| places[r.start]..places[r.end];
+        let found = Self::quickly(c, &points, start, false, None, stop, |r, room| (there(r), room.groups().map(|g| g.map(there)).collect()))?;
+        Ok(found.map(|found| found.map(|(range, groups)| c.regex().matched(range, groups))))
     }
 
     /// Searches with the program for single units: `take` gets the match and its groups. None if there is no such program, or the search took more
@@ -2386,6 +2415,9 @@ impl Regexps {
             if s.unit_ascii() && needle.unit_ascii() && repl.unit_ascii() && Self::dollars(&repl) == 0 {
                 return Self::replace_ascii(a, s, &needle, &repl, all).map_err(|_| a.string_too_long());
             }
+            if !needle.is_empty() && !s.lone_surrogates() && !needle.lone_surrogates() && !repl.lone_surrogates() && Self::dollars(&repl) == 0 {
+                return Self::replace_plain(a, s, &needle, repl, all);
+            }
             return Self::replace_pattern(a, s, needle, repl.into(), false, all);
         }
         Self::replace_pattern(a, s, needle, with, true, all)
@@ -2419,6 +2451,19 @@ impl Regexps {
             Some(buf) => a.string_from(&buf, true).into(),
             None => s.into(),
         })
+    }
+
+    /// The replacement for texts that are not all ASCII, without lone surrogates and with nothing to fill in. Their UTF-8 is searched and the pieces
+    /// around the matches are put together as they are kept, in UTF-8 and UTF-16. Both start a character at the same places, so a match is never inside one.
+    fn replace_plain<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, needle: &JsStr<'scope>, repl: JsString<'scope>, all: bool) -> Result<Value<'scope>, Error> {
+        let text: &str = &s;
+        let Some(first) = Self::seek(text, needle, 0) else { return Ok(s.into()) };
+        let (mut found, mut at) = (Charged::new(), Some(first));
+        while let Some(p) = at {
+            found.push(a, p, 0).map_err(|Refused| Refused::string(a))?;
+            at = if all { Self::seek(text, needle, p + needle.byte_len()) } else { None };
+        }
+        Ok(a.replace_places(&s, &found, needle, &repl)?.into())
     }
 
     fn replace_pattern<'scope>(a: &mut Scope<'scope, '_>, s: JsString<'scope>, needle: JsString<'scope>, with: Value<'scope>, functional: bool, all: bool) -> Result<Value<'scope>, Error> {

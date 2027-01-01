@@ -43,6 +43,7 @@ use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::{Selection, SelectionLiveRangeNotification};
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
@@ -1412,6 +1413,8 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
                 script.set_already_started(false);
                 // Step 8.2. Set script's parser document to null.
                 script.set_parser_inserted(false);
+            } else if let Some(script) = node.downcast::<SVGScriptElement>() {
+                script.may_run_again(cx);
             }
         }
 
@@ -1453,9 +1456,13 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
+        // Sanderling: Servo had nothing for step 3, so the place of the text cursor was lost.
+        let first = list.first().copied().unwrap_or_default();
         let bounding_rect = list
             .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .filter(|rect| !rect.is_empty())
+            .reduce(|all, rect| all.union(&rect))
+            .unwrap_or(first);
 
         DOMRect::new(
             cx,

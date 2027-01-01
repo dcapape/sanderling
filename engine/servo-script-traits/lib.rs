@@ -41,16 +41,18 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::generic_channel::{GenericReceiver, GenericSender};
 use servo_base::id::{
     BrowsingContextId, HistoryStateId, LCPCandidateID, PipelineId, PipelineNamespaceId,
-    PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
+    PipelineNamespaceRequest, ScriptEventLoopId, WebViewId,
 };
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
+use servo_constellation_traits::navigation_entries::NavigationEntryId;
+use servo_constellation_traits::service_workers::NewServiceWorker;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
+    ScriptToConstellationSender, ScrollStateUpdate, StructuredSerializedData,
     TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
@@ -152,21 +154,17 @@ pub enum UpdatePipelineIdReason {
     Navigation,
     /// The pipeline id is being updated due to a history traversal.
     Traversal,
+    /// Sanderling: a page of the history that is not there any more is loaded again. Its id is
+    /// used once there is something to show.
+    LoadingAgain,
 }
 
 /// Messages sent to the `ScriptThread` event loop from the `Constellation`, `Paint`, and (for
 /// now) `Layout`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptThreadMessage {
-    /// Update the state of a service worker.
-    UpdateServiceWorkerState {
-        /// The identity of the service worker.
-        worker_id: ServiceWorkerId,
-        /// The new state of the service worker.
-        state: ServiceWorkerState,
-        /// The pipeline.
-        pipeline_id: PipelineId,
-    },
+    /// Added for Sanderling: start a service worker in a thread of its own.
+    RunServiceWorker(Box<NewServiceWorker>),
     /// Span a new `Pipeline` in this `ScriptThread` and start fetching the contents
     /// according to the provided `LoadData`. This will ultimately create a `Window`
     /// and all associated data structures such as `Layout` in the `ScriptThread`.
@@ -179,8 +177,13 @@ pub enum ScriptThreadMessage {
     Resize(PipelineId, ViewportDetails, WindowSizeType),
     /// Inform the ScriptThread that some aspect of the WebViewState has changed.
     UpdateWebViewState(WebViewState),
+    /// Added for Sanderling: whether this window shows a page that must not have anything to do with
+    /// those here, because of `Cross-Origin-Opener-Policy`. To them it looks closed.
+    SetWindowIsElsewhere(BrowsingContextId, bool),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
+    /// Sanderling: the painter has lost what the page looks like.
+    PaintAgain(PipelineId),
     /// Window switched from fullscreen mode.
     ExitFullScreen(PipelineId),
     /// Added for Sanderling: the user does not want to wait for the rest of the page.
@@ -213,6 +216,9 @@ pub enum ScriptThreadMessage {
     SetDocumentActivity(PipelineId, DocumentActivity),
     /// Set whether to use less resources by running timers at a heavily limited rate.
     SetThrottled(PipelineId, bool),
+    /// Added for Sanderling: whether the page is in a tab that is hidden. Unlike pages that are
+    /// throttled, this leaves out those that have been left.
+    SetHidden(PipelineId, bool),
     /// Notifies script thread that a url should be loaded in this iframe.
     /// PipelineId is for the parent, BrowsingContextId is for the nested browsing context
     NavigateIframe(
@@ -222,6 +228,11 @@ pub enum ScriptThreadMessage {
         NavigationHistoryBehavior,
         TargetSnapshotParams,
     ),
+    /// Added for Sanderling: a page of another process sends this one elsewhere. If it lets go, it
+    /// answers with `ScriptToConstellationMessage::LeavesForOther`. The address is only there if
+    /// it leads to another place in the same page, which then goes there itself: other addresses
+    /// can hold what is not meant for this page.
+    LeaveForOther(PipelineId, NavigationHistoryBehavior, Option<ServoUrl>),
     /// Post a message to a given window.
     PostMessage {
         /// The target of the message.
@@ -249,7 +260,13 @@ pub enum ScriptThreadMessage {
         UpdatePipelineIdReason,
     ),
     /// Updates the history state and url of a given pipeline.
-    UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
+    /// Changed for Sanderling: with the entry of the history that it is at now.
+    UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl, Option<NavigationEntryId>),
+    /// Added for Sanderling: another frame has a new entry, and with it entries of this page are gone.
+    NavigationEntriesLost(PipelineId),
+    /// Added for Sanderling: going back or forward leaves this page for another one, which is at this
+    /// entry of the history.
+    LeavesByTraversal(PipelineId, ServoUrl, NavigationEntryId),
     /// Removes inaccesible history states.
     RemoveHistoryStates(PipelineId, Vec<HistoryStateId>),
     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a
@@ -523,6 +540,8 @@ pub struct InitialScriptState {
     pub user_contents_for_manager_id: FxHashMap<UserContentManagerId, UserContents>,
     /// Whether or not the embedder has indicated that networking is online.
     pub online: bool,
+    /// Sanderling: only for the pages of a tab that is debugged.
+    pub debugger: Option<embedder_traits::debugging::Connection>,
 }
 
 /// Errors from executing a paint worklet

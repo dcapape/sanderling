@@ -10,6 +10,7 @@ use servo_base::generic_channel::GenericSender;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::NavigationRequestId;
 use servo_url::ServoUrl;
+use servo_url::outside::OutsideLink;
 
 /// Messages sent from the `Constellation` to the embedder.
 pub enum ConstellationToEmbedderMsg {
@@ -55,8 +56,10 @@ pub enum ConstellationToEmbedderMsg {
     /// Sanderling: also has the number that the answer needs, and says whether it is the page of the
     /// whole tab, and not one in a frame.
     AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool),
-    /// The history state has changed.
-    HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
+    /// Sanderling: a page wants to go to an address that is for another app. The page stays.
+    OutsideLink(WebViewId, OutsideLink),
+    /// The history state has changed. Sanderling: with the page that the current entry is of.
+    HistoryChanged(WebViewId, PipelineId, Vec<ServoUrl>, usize),
     /// Added for Sanderling: pages that were left long ago are not kept any more.
     LeftPagesGone(WebViewId),
     /// A pipeline exited, whether cleanly or because its content process died.

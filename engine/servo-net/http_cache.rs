@@ -22,7 +22,8 @@ use log::{debug, error, info};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CacheMode, Destination, Request, RequestBuilder, RequestId};
+use net_traits::pub_domains::reg_suffix;
+use net_traits::request::{CacheMode, Destination, Origin, Request, RequestBuilder, RequestId};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
@@ -37,11 +38,13 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 use tokio::time::timeout;
+use url::Host;
 
 use crate::async_runtime::spawn_task;
 use crate::disk_cache::DiskCache;
 use crate::fetch::methods::{Data, DoneChannel};
 use crate::http_loader::HttpState;
+use crate::inspector::is_cache_off;
 use crate::request_filter;
 
 /// A duration in seconds.
@@ -110,33 +113,115 @@ impl std::ops::Div<u64> for ApproxDuration {
     }
 }
 
+/// Added for Sanderling: which pages share an entry of the cache. Those of other sites must not find
+/// out from how fast a file comes that it was fetched before, and so where the user has been.
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+enum Partition {
+    /// What the browser wants for itself.
+    Browser,
+    /// All in tabs of this site, as `https://example.com`. Also the user's own files, as `file:`.
+    Site(#[ignore_malloc_size_of = "Short"] StdArc<str>),
+    /// All in the tab of a page that belongs to no site. The next one is somebody else.
+    Page(ImmutableOrigin),
+}
+
+impl Partition {
+    const BROWSER: &str = "browser";
+
+    fn of(request: &Request) -> Self {
+        let client = request.client.as_ref();
+        let is_in_frame = client.is_some_and(|client| client.is_nested_browsing_context);
+        if request.destination == Destination::Document && !is_in_frame {
+            // The page that the tab goes to, not the one that it comes from.
+            return Self::of_top(&request.current_url().origin());
+        }
+        if let Some(place) = client.and_then(|client| client.frame_place.as_ref()) {
+            return Self::of_top(&place.top);
+        }
+        match client.map_or(&request.origin, |client| &client.origin) {
+            Origin::Origin(origin) => Self::of_top(origin),
+            Origin::Client => Self::Browser,
+        }
+    }
+
+    fn of_top(origin: &ImmutableOrigin) -> Self {
+        match origin {
+            ImmutableOrigin::Tuple(scheme, Host::Domain(host), _) => {
+                Self::Site(format!("{scheme}://{}", reg_suffix(host)).into())
+            },
+            ImmutableOrigin::Tuple(scheme, host, _) => Self::Site(format!("{scheme}://{host}").into()),
+            ImmutableOrigin::Opaque(_) if origin.is_file_origin() => Self::Site("file:".into()),
+            ImmutableOrigin::Opaque(_) => Self::Page(origin.clone()),
+        }
+    }
+}
+
 /// The key used to differentiate requests in the cache.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct CacheKey {
     url: ServoUrl,
+    /// Added for Sanderling.
+    partition: Partition,
+    /// Added for Sanderling: whether this is for pages that get files of other sites only without
+    /// cookies (`Cross-Origin-Embedder-Policy: credentialless`). They must not get what the server
+    /// has made for the user.
+    is_credentialless: bool,
 }
 
-impl AsRef<str> for CacheKey {
-    fn as_ref(&self) -> &str {
-        self.url.as_str()
-    }
-}
+/// Added for Sanderling: what the key of an entry for credentialless pages starts with in the file.
+const CREDENTIALLESS: &str = "credentialless ";
 
 impl CacheKey {
     /// Create a cache-key from a request.
     pub fn new(request: &Request) -> CacheKey {
         CacheKey {
             url: request.current_url(),
+            partition: Partition::of(request),
+            is_credentialless: request.embedder_policy_forbids_credentials(),
         }
+    }
+
+    /// Added for Sanderling: the key in the file, if anybody can ask for this again after a restart.
+    /// These are up to three words. No site has a space in it.
+    pub(crate) fn to_text(&self) -> Option<String> {
+        let credentialless = match self.is_credentialless {
+            true => CREDENTIALLESS,
+            false => "",
+        };
+        let partition = match &self.partition {
+            Partition::Browser => Partition::BROWSER,
+            Partition::Site(site) => site,
+            Partition::Page(_) => return None,
+        };
+        Some(format!("{credentialless}{partition} {}", self.url))
+    }
+
+    /// Added for Sanderling: the opposite of [`Self::to_text`]. Older versions wrote only the
+    /// address, which does not say whose entry it is.
+    pub(crate) fn from_text(text: &str) -> Option<CacheKey> {
+        let rest = text.strip_prefix(CREDENTIALLESS);
+        let (partition, url) = rest.unwrap_or(text).split_once(' ')?;
+        Some(CacheKey {
+            is_credentialless: rest.is_some(),
+            partition: match partition {
+                Partition::BROWSER => Partition::Browser,
+                site => Partition::Site(site.into()),
+            },
+            url: ServoUrl::parse(url).ok()?,
+        })
     }
 
     pub(crate) fn url(&self) -> &ServoUrl {
         &self.url
     }
 
-    /// Create a cache-key from a resolved URL.
-    pub fn from_url(url: ServoUrl) -> CacheKey {
-        CacheKey { url }
+    /// Added for Sanderling: the key of another address for the same pages.
+    fn with_url(&self, url: ServoUrl) -> CacheKey {
+        CacheKey {
+            url,
+            partition: self.partition.clone(),
+            is_credentialless: false,
+        }
     }
 }
 
@@ -260,7 +345,7 @@ const EARLY_PAGE_LIMIT: Duration = Duration::from_secs(5);
 /// The same as [`note_early_request`] for a page that is guessed. `LinkGuesses` counts how often that
 /// is of use.
 pub(crate) fn note_guessed_page(request: &RequestBuilder) -> bool {
-    if request_filter::has_watchers() {
+    if request_filter::has_watchers() || is_cache_off(request.target_webview_id) {
         return false;
     }
     if let Some(tab) = request.target_webview_id {
@@ -272,6 +357,9 @@ pub(crate) fn note_guessed_page(request: &RequestBuilder) -> bool {
 
 /// Returns whether to make the request at all.
 pub(crate) fn note_early_request(request: &RequestBuilder) -> bool {
+    if is_cache_off(request.target_webview_id) {
+        return false;
+    }
     let url = request.url.url();
     if request.destination == Destination::Document {
         let mut wasted = WASTED_PAGES.lock();
@@ -334,7 +422,8 @@ impl CachedResource {
     }
 
     pub(crate) fn may_be_saved(&self) -> bool {
-        self.is_done() && !self.is_for_one_use
+        // What was cut off or stopped is not whole.
+        self.is_done() && !self.is_for_one_use && !self.aborted.load(Ordering::Acquire)
     }
 
     /// Whether this was fetched early for just this request, which may use it even if it is out of
@@ -614,6 +703,25 @@ impl HttpCache {
     /// The number of entries in the memory cache. This does not say anything about the disk cache.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Removes every cached response, in memory and on disk, whose URL has the given origin.
+    /// Used to honor the Clear-Site-Data `cache` directive. Scoped to the exact origin, so a
+    /// response clears only its own origin's cached entries.
+    pub async fn clear_for_origin(&self, url: &ServoUrl) {
+        let origin = url.origin();
+        let keys: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| key.url().origin() == origin)
+            .map(|(key, _)| key)
+            .collect();
+        for key in keys {
+            self.entries.remove(&key);
+        }
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.delete_for_origin(&origin).await;
+        }
     }
 
     /// Saves removes all elements from the memory cache and stores them in the disk cache.
@@ -1523,7 +1631,7 @@ impl HttpCache {
         for header_name in &[header::LOCATION, header::CONTENT_LOCATION] {
             if let Some(location_url) = resolve_location_url(request, response, header_name.clone())
             {
-                let location_key = CacheKey::from_url(location_url);
+                let location_key = skip_key.with_url(location_url);
                 if &location_key != skip_key {
                     self.invalidate_entry(&location_key).await;
                 }

@@ -33,7 +33,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileA, GetFileType, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE, OPEN_EXISTING,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
+    OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
@@ -45,6 +46,11 @@ use super::{make_pipe, make_pipe_id, make_pipe_name, OsIpcReceiver, WinHandle};
 
 /// The most handles in one message. Real messages have a few.
 const MAX_HANDLES: usize = 4096;
+
+/// Even with so many, each with a size of up to 10 bytes, a message fits into the pipe. Only its data
+/// can be too large, and goes as shared memory then. So [`super::Message::is_too_large`] refuses
+/// nothing that is sent.
+const _: () = assert!(MAX_HANDLES * 10 + 1024 <= super::PIPE_BUFFER_SIZE);
 
 /// How long to wait for the handles of a ticket. They are always deposited before the message with
 /// the ticket is sent, so this only happens with tickets that were made up.
@@ -78,7 +84,8 @@ static NEW_DEPOSIT: Condvar = Condvar::new();
 static LAST_LOOK: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Channels are often made several at once, and each question to the browser takes time.
-const PIPES_AT_ONCE: usize = 8;
+/// Sanderling: larger batch reduces synchronous `MAKE_PIPES` roundtrips across the handle link.
+const PIPES_AT_ONCE: usize = 32;
 
 /// Pipes that the browser has made for this content process, and that are not in use yet.
 static SPARE_PIPES: Mutex<Vec<(WinHandle, WinHandle)>> = Mutex::new(Vec::new());
@@ -400,10 +407,22 @@ pub(crate) unsafe fn join(content_end: *mut c_void) -> io::Result<OsIpcReceiver>
     Ok(OsIpcReceiver::from_handle(handles.remove(0)))
 }
 
-/// Whether this is a pipe. Somebody else's process could have sent anything.
-pub(super) fn is_pipe(handle: &WinHandle) -> bool {
+/// What a handle stands for.
+pub(super) enum Kind {
+    Pipe,
+    /// No file of any kind, such as shared memory, also that of the graphics card.
+    System,
+    Other,
+}
+
+/// Somebody else's process could have sent anything.
+pub(super) fn kind(handle: &WinHandle) -> Kind {
     // SAFETY: the handle is open.
-    unsafe { GetFileType(handle.as_raw()) == FILE_TYPE_PIPE }
+    match unsafe { GetFileType(handle.as_raw()) } {
+        FILE_TYPE_PIPE => Kind::Pipe,
+        FILE_TYPE_UNKNOWN if handle.is_valid() => Kind::System,
+        _ => Kind::Other,
+    }
 }
 
 fn request(what: u8, ticket: u128, count: usize) -> Vec<u8> {
