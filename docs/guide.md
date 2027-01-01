@@ -68,13 +68,15 @@ Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderlin
 
 A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen. The very first window is 1280 x 800, or maximized if the screen is no larger than that.
 
-"Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases and caches of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
+"Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases, caches and service workers of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
 
-After a crash Sanderling offers to open the tabs again. "Always start with the tabs of last time" in the menu of a tab does that at every start (`reopen_tabs` in `settings.json`). The open tabs are kept in the folder `sessions` in the data folder, with their addresses and titles. `src/session.rs` describes it.
+After a crash Sanderling offers to open the tabs again. "Always start with the tabs of last time" in the menu of a tab does that at every start (`reopen_tabs` in `settings.json`). Only the tab that was in front loads then, and the others when you choose them. With "Leave all of them asleep" in the settings (`start_asleep`), that one waits too, and Sanderling starts with a new tab. The open tabs are kept in the folder `sessions` in the data folder, with their addresses and titles. `src/session.rs` describes it.
 
 On a Mac, Cmd takes the place of Ctrl, except in Ctrl+Tab. Cmd+[ and Cmd+] go back and forward, Cmd+Shift+[ and Cmd+Shift+] go to another tab, Ctrl+Cmd+F fills the screen, and a click with Ctrl is a right click.
 
-A tab that has not been looked at for 10 minutes sleeps: its page is taken out of memory and loaded again when the tab is chosen, scrolled to the same place. Tabs stay awake when something has been typed into them, when they play sound or video, when they have changed their title in the background, as chats do, or when another tab belongs to them. The settings change the time or turn it off, under "Performance".
+A tab that has not been looked at for 10 seconds rests: its page goes on, but keeps only what it cannot make again, and Windows can use its memory for other programs until the page needs it. A page with sound does not rest, but the pictures of its videos wait until the tab is chosen again.
+
+A tab that has not been looked at for 10 minutes sleeps: its page is taken out of memory and loaded again when the tab is chosen, scrolled to the same place. Videos go on from where they were (`src/film_places.rs`). Tabs stay awake when something has been typed into them, while they play something that can be heard, when they have changed their title in the background later on, as chats do, or when another tab belongs to them. When less than a tenth of the computer's memory is unused, a minute is enough on Windows. The settings change the time, down to a minute, or turn all of this off, under "Performance".
 
 Sanderling is as large as the system asks for, as Chrome is: the scale of the screen times the text size, which on Windows is in the settings under Accessibility and in GNOME under Large Text. macOS keeps its text size for Apple's own programs. `src/text_size.rs` reads it. The settings change that under "Appearance": one size for the browser's own tabs, address bar and menus (`interface_size` in `settings.json`), and one for websites (`zoom`).
 
@@ -97,6 +99,16 @@ On a Netflix title, watch or browse page, or on the page or play link of a Disne
 The player is a separate window owned by that browser. It uses its own profile, history and sign-in. You may need to sign in there and press Play. Sanderling sends a public page address with no query string or fragment. On Netflix browse pages it uses the selected title number when available. Private windows omit the action.
 
 Playback depends on the streaming service, your subscription and the browser's protected media support. Close the player to return to Sanderling.
+
+## Cameras, microphones and screens
+
+A page has to ask before it can use a camera or a microphone. You choose the device, and whether to allow it once, always for this site, or not at all. For a screen or a window you choose every time, and see small pictures of them first. Requests need an `https:` page, and a frame from another site gets nothing unless the page around it allows it.
+
+While a page of a window films, listens or sees a screen, a sign shows it, also when that page is in another tab or fills the screen. **Stop** there ends it for all pages of the window. Leaving a page ends it too. In `settings.json` the sites that are always allowed are `camera_allowed_on` and `microphone_allowed_on`.
+
+Calls (WebRTC) work with video, sound and data. The devices and the connections belong to the browser, and what others send in a call is unpacked in the locked-in processes of the page and the decoders. All of this is new: it has been tried with pretend devices and with Chromium, not yet with many cameras or services. Sharing the sound of a screen, choosing the loudspeaker for a call, and recording as MP4 do not work yet.
+
+`SANDERLING_PRETEND_DEVICES=1` puts made-up devices in the place of the real ones, for tests. With `SANDERLING_ALLOW_CAPTURE=1` as well, every question about them is answered with yes.
 
 ## Updates
 
@@ -189,16 +201,16 @@ With Puppeteer it is `puppeteer.connect({ browserURL: "http://127.0.0.1:9222" })
 
 What was said of WebDriver above holds here too: nothing of it runs unless you start it with this option, it cannot drive a Sanderling that you have opened yourself, web pages cannot connect, and files need `--allow-files`. There is no window without `--show`. Each context is a browser of its own with an empty profile that is deleted at the end. Whoever connects can read everything in these profiles, also cookies that pages cannot see. `--ignore-certificate-errors` is for test servers whose certificates nobody knows.
 
-It is a part of the protocol, not all of it. Pages, frames, scripts, mouse and keyboard, dialogs, new windows, screenshots, cookies, the network and accessibility work. Not there yet:
+It is a part of the protocol, not all of it. Pages, frames, scripts, mouse and keyboard, dialogs, new windows, screenshots, cookies, the network and accessibility work, and so does answering, changing or stopping requests (`page.route`, `page.setRequestInterception`), with headers of your own, passwords for sites, and being offline. Not there yet:
 
-- changing or answering requests (`page.route`, `page.setRequestInterception`), headers of your own, and working offline
+- changing the answers of sites on their way, and requests for the pages of frames
 - another user agent, language, time zone or place, phones, and touch
 - printing to PDF, filming, downloads, and giving pages permissions
 - a proxy for one context, and workers as targets of their own
 
 A program that asks for one of these gets an error in most cases. What a page writes to the console arrives as one text. Tests that rely on how Chrome lays out or draws a page can turn out differently, as this is another engine.
 
-The code is in `src/driver/protocol.rs` (what programs connect to), `src/driver/tabs.rs` (the browser of a context) and `src/inspect` (shared with the developer tools). `cargo test --release --test devtools_protocol` tries it.
+The code is in `src/driver/protocol.rs` (what programs connect to), `src/driver/tabs.rs` (the browser of a context), `src/driver/routes.rs` (requests) and `src/inspect` (shared with the developer tools). `cargo test --release --test devtools_protocol` tries it.
 
 ## Proxies
 
@@ -223,7 +235,7 @@ The panel has access to the signed-in page, including changes that JavaScript ca
 
 **Network** lists what the page asks for, from the moment the panel opens. Click a request for its headers, what was sent, the response, cookies and times, or to copy it for `curl`. **Preserve log** keeps the list when the page changes, and **Disable cache** asks for everything again. XMLHttpRequests show as fetch, and the times of name lookup, connecting and encryption are not measured apart.
 
-**Storage** shows cookies (also those that scripts cannot read), local storage, session storage and IndexedDB, for the page and its frames. Double-click a cookie or an item to change it. Records in databases can only be deleted, and Cache storage is not supported yet.
+**Storage** shows cookies (also those that scripts cannot read), local storage, session storage and IndexedDB, for the page and its frames. Double-click a cookie or an item to change it. Records in databases can only be deleted. Of cache storage it lists the names.
 
 **Debugger** needs **Reload and debug**: only then are the page's scripts prepared for it, and they run slower until **Stop**. Click a line number for a breakpoint. While a script stands still, its calls and variables show, and **Evaluate** computes with them. F8 goes on, F10 steps over, F11 into and Shift+F11 out. **Errors** can stop scripts when something is thrown. Workers can't be debugged yet.
 
@@ -286,9 +298,13 @@ To see what a screen reader gets from a page, press F12 and enter `:a11y` in the
 
 ## Extensions
 
-Choose "Extensions" in the main menu, then add one from a file: a package from Chrome (`.crx`) or a ZIP file with the extension's files in it. Sanderling says what the extension may do and asks before it adds it. A click on a `.crx` file in the list of downloads does the same. On the same page you can switch extensions off and on, read what they may do, and remove them. Removing one deletes its settings and its data. Pages that are open get an extension's scripts once you load them again.
+Choose "Extensions" in the main menu. "Chrome Web Store" there opens the store. On the page of an extension, Sanderling shows a notice of its own, "Add this extension to Sanderling?", because the store's button works only in Chrome. "Add extension…" adds one from a file: a package from Chrome (`.crx`) or a ZIP file with the extension's files in it. Sanderling says what the extension may do and asks before it adds it. A click on a `.crx` file in the list of downloads does the same. On the same page you can switch extensions off and on, read what they may do, and remove them. Removing one deletes its settings and its data. Pages that are open get an extension's scripts once you load them again.
 
-A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. ZIP files are not signed, so add only those that you trust. Extensions do not update by themselves yet.
+A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. What comes from the Chrome Web Store must have the store's signature too. ZIP files are not signed, so add only those that you trust.
+
+Signed extensions update by themselves. Sanderling asks the Chrome Web Store, or the server that the extension names, every five hours, and "Check now" on the same page does it at once. The server learns which of its extensions you have, and their versions. A new version is used once the extension has nothing to do, or at the next start. If it wants to do more than the old one, you are asked first, and the old one stays until you agree. A switch turns the updates off.
+
+The store's answer also says which extensions Google has marked. Malware is switched off at once and stays off until the mark is gone. An extension that is marked as possibly unwanted, or as breaking the store's rules, is switched off once, and you can switch it on again. With updates turned off, this happens only when you press "Check now". Extensions from elsewhere are not covered.
 
 The same page lists the extensions that you have in Chrome and Brave. "Move" brings one over with its settings and everything it has saved, so that you stay signed in to it, and "Move all" brings all of a profile. What an extension keeps only in memory cannot come along: a password manager asks for its master password once. The other browser is only read, and keeps its copy. Both can be open meanwhile; if a file is in use, Sanderling asks you to close the other browser.
 
@@ -310,7 +326,7 @@ These parts work:
 - `chrome.runtime`, `storage`, `i18n`, `tabs`, `windows`, `alarms`, `commands`, `permissions` and `action`, for the most part. `src/extensions/calls.rs` has the list.
 - `chrome.proxy`, with fixed proxies and scripts, and `chrome.webRequest.onAuthRequired`, which can also answer when a proxy or a site asks for a password. `src/extensions/proxy.rs` says whose choice counts.
 - `chrome.webRequest`: all events, without the bodies of requests. With the permission `webRequestBlocking`, an extension can also stop, redirect and change requests. Unlike Chrome, this works for every extension that asks for it.
-- `chrome.declarativeNetRequest`: blocks, redirects and changes requests by an extension's rules. Changes to the headers of requests do not work yet.
+- `chrome.declarativeNetRequest`: blocks and redirects requests by an extension's rules, and changes the headers of responses. Changes to the headers of requests do not work yet.
 - `chrome.scripting`, and the functions of `chrome.tabs` that it took the place of: scripts and styles for open pages, and content scripts that are added while the browser runs.
 - `chrome.contextMenus`: entries in the right-click menu of a page. Those for an extension's button show when you click it with the right mouse button.
 - `chrome.notifications`: cards in the lower right corner of the window, with up to two buttons.
@@ -321,6 +337,11 @@ These parts work:
 - `chrome.webNavigation` and `chrome.offscreen`.
 - `chrome.sidePanel`: a page of the extension beside the web page, for the whole window or for one tab. A click on the extension's button opens it if the extension asks for that, and "Open side panel" in the button's menu does so for the others. Drag its edge to change the width. It is always on the right.
 - `chrome.downloads`, without pausing, without a choice of the folder, and without `onDeterminingFilename`. `open` shows the file in its folder, where it is up to you to open it.
+- `chrome.history`, except for the event `onVisitRemoved`, and `chrome.topSites` and `chrome.search`.
+- `chrome.identity.launchWebAuthFlow`: signing in at a site that sends you back to the extension. `getAuthToken`, which needs a Google account in the browser, does not work.
+- `chrome.browsingData`: deletes cookies, storage, databases, the cache, the history and the list of downloads. For single sites, or for a time, not all of them can be deleted, and the extension gets an error then.
+- Messages from websites to the extensions that name them in `externally_connectable`.
+- `chrome.tabCapture` and `chrome.desktopCapture`: recording a tab, a window or the screen, as WebM and not as MP4.
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
 - `chrome.runtime.connectNative` and `sendNativeMessage`, for extensions with a companion program on your computer. See below.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
@@ -347,7 +368,7 @@ For makers of such programs: Sanderling reads the same files as Chrome, and firs
 
 ### What is missing
 
-`chrome.history` and `chrome.identity` do not work yet. Their functions are there, so that extensions start, but fail or do nothing. Sanderling names the parts of an extension that it does not support when it loads it.
+Extensions cannot use the debugger (`chrome.debugger`), add their own developer tools, take a word in the address bar (`omnibox`), read text aloud (`chrome.tts`) or change groups of tabs. Some of these functions are there, so that extensions start, but give an error. Sanderling names the parts of an extension that it does not support when you add it. [sanderlingbrowser.com/extensions](https://sanderlingbrowser.com/extensions) lists which functions are there and which are missing, and how the 200 most used extensions did in tests on Linux.
 
 An extension's data is kept in the folder `extensions` of the data folder.
 
@@ -364,4 +385,4 @@ On its first start Sanderling offers to import from the default browser, if that
 
 On disk, cookies are encrypted with a key that Windows, the keychain of a Mac or the keyring on Linux looks after (`vault/README.md`). That does not protect them from other programs that you run, or from a page that breaks out of the engine and its sandbox.
 
-Passwords, open tabs and extensions are not imported.
+Passwords and open tabs are not imported. Extensions come over on a page of their own, see "Extensions" above.
