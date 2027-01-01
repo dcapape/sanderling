@@ -52,6 +52,9 @@ function Assert-Same($what, $is, $wanted) {
 
 $window = Open-Browser
 "     at first: $(Get-Size $window)"
+# The first time, it is maximized if the screen is small.
+[Native]::ShowWindow($window, 9) | Out-Null
+Start-Sleep 2
 [Native]::MoveWindow($window, 40, 30, 820, 610, $true) | Out-Null
 Start-Sleep 2
 $size = Get-Size $window
